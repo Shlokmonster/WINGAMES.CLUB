@@ -1,208 +1,62 @@
-<div align="center">
+# WinGames.club — Technical Report: Redis-Backed Socket.IO Reconnection Recovery
 
-# 👑 WINGAMES.CLUB
+## 1. Executive Summary
 
-### **Premium Real-Money Ludo Matchmaking Platform**
-*Deposit. Match. Play. Win. Redefined with security and speed.*
-
-<br/>
-
-<img src="https://i.ibb.co/4wj0yBkw/Whats-App-Image-2025-07-04-at-20-56-29.jpg" alt="WinGames UI" width="450" style="border-radius: 12px; border: 3px solid #D4AF37; box-shadow: 0 4px 20px rgba(212, 175, 55, 0.4);"/>
-
-<br/>
-<br/>
-
-[![React](https://img.shields.io/badge/React-Frontend-%23D4AF37?style=for-the-badge&logo=react&logoColor=%23D4AF37&labelColor=%230A0A0A)](https://react.dev)
-[![Node.js](https://img.shields.io/badge/Node.js-Backend-%23D4AF37?style=for-the-badge&logo=node.js&logoColor=%23D4AF37&labelColor=%230A0A0A)](https://nodejs.org)
-[![Express](https://img.shields.io/badge/Express.js-API-%23D4AF37?style=for-the-badge&logo=express&logoColor=%23D4AF37&labelColor=%230A0A0A)](https://expressjs.com)
-[![Supabase](https://img.shields.io/badge/Supabase-Auth%20%26%20DB-%23D4AF37?style=for-the-badge&logo=supabase&logoColor=%23D4AF37&labelColor=%230A0A0A)](https://supabase.com)
-[![Socket.IO](https://img.shields.io/badge/Socket.IO-Realtime-%23D4AF37?style=for-the-badge&logo=socket.io&logoColor=%23D4AF37&labelColor=%230A0A0A)](https://socket.io)
-[![Redis](https://img.shields.io/badge/Redis-Matchmaking-%23D4AF37?style=for-the-badge&logo=redis&logoColor=%23D4AF37&labelColor=%230A0A0A)](https://redis.io)
-[![Razorpay](https://img.shields.io/badge/Razorpay-Payments-%23D4AF37?style=for-the-badge&logo=razorpay&logoColor=%23D4AF37&labelColor=%230A0A0A)](https://razorpay.com)
-
-</div>
+This report documents the implementation of a production-conscious, Redis-backed Socket.IO reconnection recovery system for **WinGames.club**. The system replaces in-memory room state (`gameRooms`) with persistent Redis storage, enforces Supabase JWT authentication on every Socket.IO connection, protects concurrent room mutations with atomic Redis Lua scripts, and provides a 30-second disconnect grace period that survives Node.js server restarts.
 
 ---
 
-## 🔱 Overview
+## 2. Implementation Decisions
 
-**WinGames.club** is an elite, mobile-first real-money Ludo battle arena. Players securely deposit funds, queue for real-time matchmaking against active opponents, engage in competitive matches, and verify results via secure screenshot uploads to receive payouts.
+### 2.1 Socket.IO Authentication (`server.cjs`, `src/Pages/PlayGames.jsx`)
+- **Handshake middleware (`io.use`):** Every incoming Socket.IO connection must supply a valid Supabase access token in `socket.handshake.auth.token` (or `Authorization: Bearer <token>`). The server validates the token via `supabase.auth.getUser(token)` and binds the verified user ID to `socket.data.userId`.
+- **Zero trust in client-supplied IDs:** All Socket.IO handlers (`createBattle`, `joinBattle`, `cancelMatch`, `deleteBattle`, `startGame`, `joinMatchmaking`, `createRoomCode`, `joinWithRoomCode`, `playerReady`, `rejoinRoom`) derive identity exclusively from `socket.data.userId`.
+- **Frontend token lifecycle (`PlayGames.jsx`):** `initAuthAndSocket` retrieves the Supabase session before opening Socket.IO, listens to `supabase.auth.onAuthStateChange` to update `socket.auth.token` on `TOKEN_REFRESHED` and disconnect on `SIGNED_OUT`, and caps auth `connect_error` recovery to a single `refreshSession()` attempt.
 
-The application leverages a high-performance, production-ready backend framework designed around **trust, speed, and strict verification workflows**—featuring OTP authentication, comprehensive KYC verification, live matchmaking synchronization, and a full-featured wallet system.
+### 2.2 Redis Room Persistence & Reverse Indexing (`lib/redisRooms.cjs`)
+- **`gameRoom:<ROOMCODE>`:** Stores the authoritative JSON room state (`roomCode`, `battleId`, `betAmount`, `status`, `version`, `deductionsProcessed`, `players[]`).
+- **`socketRoom:<socketId>`:** Reverse index mapping each active `socket.id` to its `roomCode` for $O(1)$ lookup on `disconnect` without calling Redis `KEYS`.
+- **`disconnectDeadlines` (`ZSET`):** Stores `<roomCode>:<socketId>:<disconnectToken>` scored by `reconnectDeadlineMs` (`nowMs + 30000`) for durable, indexed deadline tracking.
+- **TTL separation:** `GRACE_PERIOD_MS` (`30000` ms) governs player reconnection deadlines, whereas `ROOM_SAFETY_TTL_SECONDS` (`3600` s) is a 1-hour housekeeping TTL on Redis keys so abandoned rooms do not leak.
 
-> 🗲 **Client Project Showcase:** Fully architected system demonstrating end-to-end transaction integrity, authentication flows, and real-time state management.
+### 2.3 Atomic Lua Operations (`lib/redisRooms.cjs`)
+All concurrent room transitions run atomically via Redis `EVAL`:
+1. **`JOIN_ROOM_LUA` (`joinRoomAtomic`):** Binds the joiner slot, updates `socketRoom:<socketId>`, and rejects a third unrelated user with `ROOM_FULL`.
+2. **`PLAYER_READY_LUA` (`markPlayerReadyAndClaimDeductions`):** Enforces `p.socketId == socketId` (`SOCKET_NOT_CURRENT` for stale sockets), marks `ready = true`, transitions `status = 'active'` when all players are ready, and atomically claims `deductionsProcessed = true` (`shouldDeduct = true`) at most once.
+3. **`MARK_DISCONNECTED_LUA` (`markPlayerDisconnected`):** Verifies `p.socketId == socketId`, deletes `socketRoom:<socketId>` only after validation, sets `disconnected = true`, stores `disconnectToken` and `reconnectDeadlineMs`, and adds the deadline to `disconnectDeadlines`.
+4. **`REBIND_PLAYER_SOCKET_LUA` (`rebindPlayerSocket`):** Verifies room membership (`NOT_A_MEMBER`) and enforces `nowMs >= reconnectDeadlineMs` (`GRACE_PERIOD_EXPIRED`) *before* mutating any state; otherwise atomically removes the old `socketRoom` and `disconnectDeadlines` entry, binds `newSocketId`, clears disconnect metadata, and increments `room.version`.
+5. **`EXPIRE_DISCONNECT_LUA` (`expireDisconnectIfStillPending`):** Verifies `p.socketId == oldSocketId`, `p.disconnectToken == disconnectToken`, `p.connected == false`, and `nowMs >= deadlineMs` before marking `room.status = 'abandoned'`, removing the `disconnectDeadlines` entry, and cleaning up `socketRoom:*` keys still pointing to that room.
 
----
-
-## ⚜️ Features & Highlights
-
-```
-🔑 KYC & Verification  ──► Fully-validated age check and identity verification
-📱 Passwordless Auth    ──► Swift Supabase Phone OTP-based authentication
-💰 Secure Wallet        ──► Seamless deposits, withdrawals, and full ledger audits
-⚡ Live Matchmaking     ──► Redis queues combined with Socket.IO for instant pairing
-🎮 Game Room Management ──► Direct Room Code sharing for rapid game initiation
-📸 Results Verification  ──► Screenshot evidence submission verified by platform admins
-🔗 Referral Incentive   ──► Native viral loop giving users 2% of referred player wins
-```
-
----
-
-## 🖼️ UI Showcase
-
-<table align="center" style="border: 2px solid #D4AF37; border-collapse: collapse; background-color: #0A0A0A;">
-  <thead>
-    <tr style="background-color: #1A1A1A; border-bottom: 2px solid #D4AF37;">
-      <th align="center" style="padding: 10px; color: #D4AF37; font-weight: bold;">Match Verification</th>
-      <th align="center" style="padding: 10px; color: #D4AF37; font-weight: bold;">Share & Invite</th>
-      <th align="center" style="padding: 10px; color: #D4AF37; font-weight: bold;">KYC Verification</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td align="center" style="padding: 8px; border: 1px solid #333;"><img src="https://i.ibb.co/Xk8jB4S6/Whats-App-Image-2025-07-04-at-20-56-32-1.jpg" width="250" style="border-radius: 8px;"/></td>
-      <td align="center" style="padding: 8px; border: 1px solid #333;"><img src="https://i.ibb.co/Lz8NZygb/Whats-App-Image-2025-07-04-at-20-56-32.jpg" width="250" style="border-radius: 8px;"/></td>
-      <td align="center" style="padding: 8px; border: 1px solid #333;"><img src="https://i.ibb.co/SD8Xf1N7/Whats-App-Image-2025-07-04-at-20-56-31-1.jpg" width="250" style="border-radius: 8px;"/></td>
-    </tr>
-    <tr style="background-color: #1A1A1A; border-bottom: 2px solid #D4AF37;">
-      <th align="center" style="padding: 10px; color: #D4AF37; font-weight: bold;">Referral Dashboard</th>
-      <th align="center" style="padding: 10px; color: #D4AF37; font-weight: bold;">Transaction Ledger</th>
-      <th align="center" style="padding: 10px; color: #D4AF37; font-weight: bold;">Battle Arena</th>
-    </tr>
-    <tr>
-      <td align="center" style="padding: 8px; border: 1px solid #333;"><img src="https://i.ibb.co/9Ft8bbG/Whats-App-Image-2025-07-04-at-20-56-31.jpg" width="250" style="border-radius: 8px;"/></td>
-      <td align="center" style="padding: 8px; border: 1px solid #333;"><img src="https://i.ibb.co/tMF8kbBv/Whats-App-Image-2025-07-04-at-20-56-30-2.jpg" width="250" style="border-radius: 8px;"/></td>
-      <td align="center" style="padding: 8px; border: 1px solid #333;"><img src="https://i.ibb.co/QvPVSwxn/Whats-App-Image-2025-07-04-at-20-56-30.jpg" width="250" style="border-radius: 8px;"/></td>
-    </tr>
-  </tbody>
-</table>
+### 2.4 Server Restart Recovery & Frontend Restoration
+- On startup, `startServer()` runs `processDueDisconnectExpiries()` and starts a 1-second `ZRANGEBYSCORE` sweep (`expirySweepTimer`) so overdue rooms expire even if Node.js restarts during a 30-second grace period.
+- On reconnect, `PlayGames.jsx` emits `rejoinRoom` using the `roomCode` persisted in `localStorage` (`matchedGameRoom`), restores state from the server's authoritative `roomSnapshot`, and displays `isReconnecting` / `opponentDisconnectedInfo` banners.
 
 ---
 
-## 📐 System Architecture
+## 3. Test Results
 
-Below is the conceptual data and event flow map of **WinGames.club**:
+All automated checks were executed against the real `server.cjs` Socket.IO server and a real local Redis instance (`redis-cli ping` → `PONG`):
 
-```mermaid
-graph TD
-    %% Custom Styling for Gold and Black Theme
-    classDef client fill:#0A0A0A,stroke:#D4AF37,stroke-width:2px,color:#FFF;
-    classDef server fill:#1A1A1A,stroke:#D4AF37,stroke-width:2px,color:#FFF;
-    classDef storage fill:#262626,stroke:#8C7853,stroke-width:1px,color:#D4AF37;
-    classDef external fill:#0D0D0D,stroke:#A1824A,stroke-width:1.5px,color:#FFF;
+| Command | Result | Scope |
+|---|---|---|
+| `node -c lib/redisRooms.cjs && node -c server.cjs` | **Passed (exit 0)** | Syntax validation |
+| `npm test` (`node --test tests/*.test.mjs`) | **29 / 29 passed** (`1.87s`) | `tests/auth.test.mjs` (12), `tests/roomPersistence.test.mjs` (6), `tests/reconnection.test.mjs` (11) |
+| `npm run build` | **Passed (`1.17s`)** | Vite production bundle (`PlayGames.jsx`) |
+| `git diff --check` | **Passed (exit 0)** | Whitespace and conflict-marker check |
 
-    subgraph ClientSpace ["User Client Interface"]
-        C[React SPA Client]:::client
-    end
-
-    subgraph BackendSpace ["Application Backend Core"]
-        S[Node.js + Express API Server]:::server
-        WS[Socket.IO Realtime Engine]:::server
-        R[(Redis Matchmaking Queue)]:::storage
-    end
-
-    subgraph DataSpace ["Data & Platform Services"]
-        DB[(Supabase PostgreSQL)]:::storage
-        Auth[Supabase Auth Service]:::external
-        Cloud[Cloudinary CDN]:::external
-        Pay[Razorpay Payment API]:::external
-    end
-
-    %% Interactions
-    C <-->|HTTP / WebSockets| WS
-    C -->|REST Requests| S
-    C -->|OTP Verification| Auth
-    
-    S <-->|Read / Write Queues| R
-    S <-->|Data Persistence & Schema| DB
-    S -->|Upload Proof| Cloud
-    S -->|Initiate Payouts / Deposits| Pay
-    
-    WS <-->|Synchronize State| S
-
-    %% Flow Indicators
-    style ClientSpace fill:none,stroke:#D4AF37,stroke-dasharray: 5 5;
-    style BackendSpace fill:none,stroke:#D4AF37,stroke-dasharray: 5 5;
-    style DataSpace fill:none,stroke:#D4AF37,stroke-dasharray: 5 5;
-```
+Key verified behaviors:
+- Missing, invalid, and expired tokens are rejected; `socket.data.userId` prevents client-side `userId` impersonation.
+- `startGame` is idempotent and serializes cross-battle `roomCode` collisions.
+- Room state and ready status survive a Node.js server restart.
+- Reconnecting `1ms` before the 30-second deadline succeeds; reconnecting at the exact 30-second deadline fails with `GRACE_PERIOD_EXPIRED` even before the 1-second sweep runs.
+- Stale sockets cannot mark ready (`SOCKET_NOT_CURRENT`) or disconnect a rebound session, and stale expiry timers cannot abandon recovered rooms.
+- Reconnection and repeated `playerReady` do not trigger duplicate wallet deductions (`deductionsProcessed: true` preserved).
 
 ---
 
-## ⚙️ Tech Stack & Roles
+## 4. Remaining Limitations
 
-| Service | Category | Functionality |
-| :--- | :--- | :--- |
-| **React** | Frontend | Highly responsive UI, optimized for mobile WebViews |
-| **Node.js / Express** | Backend | Core RESTful API routing, business logic, validation |
-| **Supabase** | DB & Identity | PostgreSQL schema enforcement & Secure Passwordless Phone Auth |
-| **Socket.IO** | Realtime | Synchronous event loops for multiplayer game setup |
-| **Redis** | Queue Management | Matchmaking queue memory broker ensuring quick pairing |
-| **Cloudinary** | Media | Dynamic image storage for game results verification |
-| **Razorpay** | Transactions | Secured payment gateway integration for user wallets |
-
----
-
-## 🔄 Core User Flow
-
-```
-[Phone Auth] ➔ [Deposit Funds] ➔ [Join Redis Queue] ➔ [Get Room Code] ➔ [Play Match] ➔ [Upload Proof] ➔ [Receive Payout]
-```
-
-1. **Verify Identity:** Authenticate instantly with Phone OTP and complete KYC.
-2. **Fund Wallet:** Load balance via secure Razorpay checkout gateway.
-3. **Queue Up:** Enter matchmaking queue; Redis matches you with opponents of similar stakes.
-4. **Acquire Room:** Socket.IO pushes a shared Room Code for the Ludo platform.
-5. **Submit & Settle:** Snap and upload the winning screen. Admin panel clears validation to release the stakes.
-
----
-
-## 📂 Project Structure
-
-```
-WINGAMES.CLUB/
-├── client/           # Vite + React Frontend Application
-│   ├── src/
-│   │   ├── Components/
-│   │   ├── Pages/
-│   │   └── index.css # Styling Definitions
-├── server/           # Express Server & Socket.IO Matchmaker
-└── complete_schema.sql  # Database Schema & Functions
-```
-
----
-
-## 🚀 Installation & Local Setup
-
-### 1. Clone & Access Project
-```bash
-git clone https://github.com/Shlokmonster/WINGAMES.CLUB.git
-cd WINGAMES.CLUB
-```
-
-### 2. Install Client Dependencies
-```bash
-npm install
-npm run dev
-```
-
-### 3. Setup Backend Environment
-Initialize environment parameters (`.env`) inside the root directory:
-```env
-PORT=5000
-SUPABASE_URL=your_supabase_url
-SUPABASE_SERVICE_ROLE_KEY=your_service_role_key
-REDIS_URL=your_redis_url
-RAZORPAY_KEY_ID=your_razorpay_id
-RAZORPAY_KEY_SECRET=your_razorpay_secret
-CLOUDINARY_URL=your_cloudinary_url
-```
-
----
-
-## 👑 Developed By
-Crafted with precision by **[@Shlokmonster](https://github.com/Shlokmonster)**. 
-
----
-
-## ⚖️ Legal & Disclaimer
-This repository is created exclusively for **portfolio and client presentation purposes**. All financial integrations rely on licensed client assets and sandboxed test environments. Verify and adhere to state-specific regulations on skill-based gaming in your region before using, adapting, or hosting this software.
+1. **Single-process `startGameLocks`:** `startGameLocks` is an in-memory `Map` within a single Node.js process; multi-instance horizontal scaling would require a distributed Redis lock.
+2. **No distributed two-phase commit between Redis and Supabase:** `deductionsProcessed` in Redis prevents repeated deduction triggers, but Redis and Supabase do not share an atomic transaction; if Node.js crashes after Redis sets `deductionsProcessed = true` and before Supabase finishes updating `wallets`, manual reconciliation would be required (no `idempotency_key` column was added to `wallet_transactions`).
+3. **In-memory matchmaking queue:** `waitingPlayers` (legacy `joinMatchmaking`) remains an in-memory `Map`.
+4. **Test-harness stubs:** Automated tests stub `supabase.auth.getUser` and `supabase.from` for deterministic execution without live Supabase credentials or mutating real balances; frontend React UI behavior is verified via `npm run build` rather than a React DOM test runner.

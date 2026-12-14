@@ -26,6 +26,9 @@ const PlayGames = () => {
     const [isCreator, setIsCreator] = useState(false);
     const [showRoomInput, setShowRoomInput] = useState(false);
     const [matchStatus, setMatchStatus] = useState('');
+    const [isReconnecting, setIsReconnecting] = useState(false);
+    const [opponentDisconnectedInfo, setOpponentDisconnectedInfo] = useState(null);
+    const hasNavigatedRef = useRef(false);
     
     // Battle creation state
     const [battleAmount, setBattleAmount] = useState('');
@@ -154,9 +157,22 @@ const PlayGames = () => {
     const navigate = useNavigate();
 
     useEffect(() => {
-        // Get current user
-        const getCurrentUser = async () => {
+        let isMounted = true;
+        let authSubscription = null;
+        let refreshAttempted = false;
+        let latestAccessToken = null;
+        let signedOut = false;
+
+        // Get current user, session token, and initialize authenticated Socket.IO connection
+        const initAuthAndSocket = async () => {
+            const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+            if (sessionError) {
+                console.error('Error fetching Supabase session:', sessionError);
+            }
+
             const { data: { user } } = await supabase.auth.getUser();
+            if (!isMounted) return;
+
             if (user) {
                 setUser(user);
                 console.log('Current user set:', user.id);
@@ -188,24 +204,70 @@ const PlayGames = () => {
                     console.log('Username set:', data.username);
                 }
             }
-        };
-        
-        getCurrentUser();
-        
-        // Initialize Socket.IO connection (dynamic for production and dev)
-        console.log('Connecting to socket server:', import.meta.env.VITE_BACKEND_URL);
-        socketRef.current = io(import.meta.env.VITE_BACKEND_URL);
-        
-        // Connection status listeners
-        socketRef.current.on('connect', () => {
-            console.log('Socket connected successfully! ID:', socketRef.current.id);
-            toast.success('Connected to matchmaking server!');
-        });
-        
-        socketRef.current.on('connect_error', (err) => {
-            console.error('Socket connection error:', err);
-            toast.error(`Connection error: ${err.message}`);
-        });
+
+            const initialToken = latestAccessToken || session?.access_token;
+            if (!isMounted || signedOut || !initialToken) {
+                console.warn('No active Supabase access token; skipping Socket.IO connection.');
+                return;
+            }
+
+            // Initialize Socket.IO connection with Supabase access token
+            console.log('Connecting to socket server:', import.meta.env.VITE_BACKEND_URL);
+            socketRef.current = io(import.meta.env.VITE_BACKEND_URL, {
+                auth: {
+                    token: initialToken
+                }
+            });
+
+            // Connection status listeners
+            socketRef.current.on('connect', () => {
+                refreshAttempted = false;
+                console.log('Socket connected successfully! ID:', socketRef.current.id);
+                toast.success('Connected to matchmaking server!');
+
+                // If user has an active roomCode, automatically request authoritative snapshot
+                if (gameRoomRef.current?.roomCode) {
+                    setIsReconnecting(true);
+                    socketRef.current.emit('rejoinRoom', {
+                        roomCode: gameRoomRef.current.roomCode
+                    });
+                }
+            });
+
+            socketRef.current.on('disconnect', () => {
+                if (gameRoomRef.current?.roomCode) {
+                    setIsReconnecting(true);
+                }
+            });
+
+            socketRef.current.on('connect_error', async (err) => {
+                console.error('Socket connection error:', err);
+                const isAuthError = err?.message?.toLowerCase().includes('authentication');
+
+                if (isAuthError && !refreshAttempted) {
+                    refreshAttempted = true;
+                    const { data: refreshData, error: refreshError } = await supabase.auth.refreshSession();
+                    const freshToken = refreshData?.session?.access_token;
+
+                    if (!refreshError && freshToken && socketRef.current) {
+                        socketRef.current.auth = { token: freshToken };
+                        socketRef.current.connect();
+                        return;
+                    }
+
+                    // Do not silently reconnect with a stale or expired token
+                    if (socketRef.current) {
+                        socketRef.current.disconnect();
+                    }
+                    toast.error('Session expired. Please sign in again.');
+                    return;
+                }
+
+                if (isAuthError && socketRef.current) {
+                    socketRef.current.disconnect();
+                }
+                toast.error(`Connection error: ${err.message}`);
+            });
 
         socketRef.current.on('matchCancelled', handleMatchCancelled);
         socketRef.current.on('runningBattlesUpdate', handleRunningBattlesUpdate);
@@ -396,22 +458,24 @@ const PlayGames = () => {
             setIsReady(false);
         });
         
-        // Handle the new direct ready status updates
+        // Handle the new direct ready status updates (using refs to avoid stale closures)
         socketRef.current.on('directReadyUpdate', (data) => {
             console.log('Received directReadyUpdate:', data);
-            
+            const activeRoom = gameRoomRef.current;
+            const activeUser = userRef.current;
+
             // Only process if this update is for our current room
-            if (gameRoom && data.roomCode === gameRoom.roomCode && user) {
+            if (activeRoom && data.roomCode === activeRoom.roomCode && activeUser) {
                 console.log('Processing direct ready update for room:', data.roomCode);
-                
+
                 // Determine which player is the current user and which is the opponent
                 let currentPlayerInfo, opponentInfo;
-                
-                if (data.currentPlayer.userId === user.id) {
+
+                if (data.currentPlayer.userId === activeUser.id) {
                     currentPlayerInfo = data.currentPlayer;
                     opponentInfo = data.opponent;
                     console.log('Current user is the player who just updated ready status');
-                } else if (data.opponent.userId === user.id) {
+                } else if (data.opponent.userId === activeUser.id) {
                     currentPlayerInfo = data.opponent;
                     opponentInfo = data.currentPlayer;
                     console.log('Current user is the opponent of the player who just updated ready status');
@@ -554,8 +618,10 @@ const PlayGames = () => {
                     console.log('Storing game info and redirecting:', gameInfo);
                     localStorage.setItem('lastGameInfo', JSON.stringify(gameInfo));
                     
-                    // Navigate to match verification page after a short delay
+                    // Navigate to match verification page after a short delay (guarded against duplicates)
                     setTimeout(() => {
+                        if (hasNavigatedRef.current) return;
+                        hasNavigatedRef.current = true;
                         console.log('Executing navigation to match verification...');
                         navigate('/match-verification');
                     }, 2000);
@@ -604,9 +670,11 @@ const PlayGames = () => {
             console.log('Storing game info:', gameInfo);
             localStorage.setItem('lastGameInfo', JSON.stringify(gameInfo));
 
-            // Navigate to match verification page after a short delay
+            // Navigate to match verification page after a short delay (guarded against duplicates)
             console.log('Starting navigation timeout...');
             setTimeout(() => {
+                if (hasNavigatedRef.current) return;
+                hasNavigatedRef.current = true;
                 console.log('Executing navigation to match verification...');
                 navigate('/match-verification');
             }, 2000);
@@ -630,29 +698,136 @@ const PlayGames = () => {
             setTimeout(() => setError(''), 5000);
         });
         
+        socketRef.current.on('roomSnapshot', (snapshot) => {
+            console.log('Received authoritative roomSnapshot:', snapshot);
+            setIsReconnecting(false);
+
+            const restoredRoom = {
+                ...(gameRoomRef.current || {}),
+                roomCode: snapshot.roomCode,
+                battleId: snapshot.battleId || gameRoomRef.current?.battleId,
+                betAmount: snapshot.betAmount,
+                status: snapshot.status,
+                version: snapshot.version,
+                codeShared: Boolean(snapshot.roomCode),
+                isRoomCodeCreator: Boolean(snapshot.you?.isCreator),
+                opponent: snapshot.opponent ? {
+                    userId: snapshot.opponent.userId,
+                    username: snapshot.opponent.username,
+                    isReady: Boolean(snapshot.opponent.ready)
+                } : gameRoomRef.current?.opponent,
+                players: snapshot.players
+            };
+
+            setGameRoom(restoredRoom);
+            localStorage.setItem('matchedGameRoom', JSON.stringify(restoredRoom));
+            setRoomCode(snapshot.roomCode);
+            setIsCreator(Boolean(snapshot.you?.isCreator));
+            setIsReady(Boolean(snapshot.you?.ready));
+            setOpponentReady(Boolean(snapshot.opponent?.ready));
+            setShowRoomInput(true);
+
+            if (snapshot.opponent?.disconnected) {
+                setOpponentDisconnectedInfo({
+                    username: snapshot.opponent.username,
+                    reconnectDeadline: snapshot.opponent.reconnectDeadline
+                });
+                setMatchStatus(`${snapshot.opponent.username || 'Opponent'} disconnected. Waiting up to 30s to reconnect...`);
+            } else {
+                setOpponentDisconnectedInfo(null);
+                setMatchStatus('Reconnected to room.');
+            }
+            toast.success('Reconnected to room!');
+        });
+
+        socketRef.current.on('opponentDisconnected', (data) => {
+            setOpponentDisconnectedInfo({
+                username: data.username,
+                reconnectDeadline: data.reconnectDeadline
+            });
+            setMatchStatus(data.message || `${data.username || 'Opponent'} disconnected. Waiting up to 30s...`);
+            toast.warning(data.message || 'Opponent disconnected. Waiting 30s for reconnection...');
+        });
+
+        socketRef.current.on('opponentReconnected', (data) => {
+            setOpponentDisconnectedInfo(null);
+            setMatchStatus(data.message || 'Opponent reconnected!');
+            toast.success(data.message || 'Opponent reconnected!');
+        });
+
+        socketRef.current.on('roomAbandoned', (data) => {
+            setIsReconnecting(false);
+            setOpponentDisconnectedInfo(null);
+            setMatchStatus(data.message || 'Match abandoned after disconnect grace period expired.');
+            toast.error(data.message || 'Match abandoned after 30s grace period expired.');
+            localStorage.removeItem('matchedGameRoom');
+            setGameRoom(null);
+            setIsReady(false);
+            setOpponentReady(false);
+            setShowRoomInput(false);
+            setRoomCode('');
+        });
+
+        socketRef.current.on('rejoinError', (data) => {
+            setIsReconnecting(false);
+            if (data.reason === 'ROOM_NOT_FOUND' || data.reason === 'ROOM_CLOSED' || data.reason === 'NOT_A_MEMBER') {
+                localStorage.removeItem('matchedGameRoom');
+                setGameRoom(null);
+                setShowRoomInput(false);
+            }
+            toast.error(data.message || 'Could not rejoin room.');
+        });
+
         // Listen for roomCodeAvailable (opponent receives room code in real-time)
         socketRef.current.on('roomCodeAvailable', (data) => {
             console.log('Received roomCodeAvailable:', data);
             setRoomCode(data.roomCode);
             setGameRoom(prev => {
                 if (!prev) return null;
-                return {
+                const updated = {
                     ...prev,
                     roomCode: data.roomCode,
                     codeShared: true // Mark that code has been shared
                 };
+                localStorage.setItem('matchedGameRoom', JSON.stringify(updated));
+                return updated;
             });
             setShowRoomInput(true);
             setMatchStatus('Room code received. Join this room in Ludo King app, then click Ready.');
             toast.success('Room code received! Join this room in Ludo King app, then click I\'M READY.');
         });
+        };
+
+        initAuthAndSocket();
+
+        const { data: authListener } = supabase.auth.onAuthStateChange((event, nextSession) => {
+            if (event === 'SIGNED_OUT' || !nextSession?.access_token) {
+                signedOut = true;
+                latestAccessToken = null;
+                if (socketRef.current) {
+                    socketRef.current.disconnect();
+                }
+                return;
+            }
+            signedOut = false;
+            latestAccessToken = nextSession.access_token;
+            if (!socketRef.current) return;
+            socketRef.current.auth = { token: nextSession.access_token };
+            if (!socketRef.current.connected) {
+                socketRef.current.connect();
+            }
+        });
+        authSubscription = authListener?.subscription || null;
         
         // Cleanup on unmount
         return () => {
+            isMounted = false;
+            if (authSubscription) {
+                authSubscription.unsubscribe();
+            }
             if (socketRef.current) {
                 console.log('Disconnecting socket...');
-                socketRef.current.off('matchCancelled', handleMatchCancelled);
-                socketRef.current.off('runningBattlesUpdate', handleRunningBattlesUpdate);
+                socketRef.current.removeAllListeners();
                 socketRef.current.disconnect();
                 socketRef.current = null;
             }
@@ -786,12 +961,18 @@ const PlayGames = () => {
             betAmount: gameRoom.betAmount
         });
         
-        // Update local game room state to show code has been shared
-        setGameRoom(prev => ({
-            ...prev,
-            roomCode: roomCode.toUpperCase(),
-            codeShared: true
-        }));
+        // Update local game room state and persist to localStorage for reload recovery
+        const normalizedCode = roomCode.trim().toUpperCase();
+        setGameRoom(prev => {
+            if (!prev) return null;
+            const updated = {
+                ...prev,
+                roomCode: normalizedCode,
+                codeShared: true
+            };
+            localStorage.setItem('matchedGameRoom', JSON.stringify(updated));
+            return updated;
+        });
     };
     
     const joinWithRoomCode = () => {
@@ -1012,6 +1193,14 @@ const PlayGames = () => {
                         {console.log('RENDER - gameRoom:', gameRoom)}
                         {console.log('RENDER - codeShared:', gameRoom.codeShared)}
                         <h3>{isCreator ? 'Create Room Code' : 'Enter Room Code'}</h3>
+                        {isReconnecting && (
+                            <p style={{ color: '#e67e22', fontWeight: 600 }}>Reconnecting to room...</p>
+                        )}
+                        {opponentDisconnectedInfo && (
+                            <p style={{ color: '#e67e22', fontWeight: 600 }}>
+                                {opponentDisconnectedInfo.username || 'Opponent'} disconnected. Waiting up to 30s to reconnect...
+                            </p>
+                        )}
                         <p>Opponent: {gameRoom.opponent?.username}</p>
                         <p>Bet Amount: ₹{gameRoom.betAmount}</p>
                         

@@ -6,6 +6,21 @@ const Redis = require('redis');
 const cors = require('cors');
 const { createClient } = require('@supabase/supabase-js');
 const { v4: uuidv4 } = require('uuid');
+const {
+  GRACE_PERIOD_MS,
+  ROOM_SAFETY_TTL_SECONDS,
+  normalizeRoomCode,
+  getRoom,
+  saveNewRoom,
+  deleteRoom,
+  getRoomCodeBySocket,
+  joinRoomAtomic,
+  markPlayerReadyAndClaimDeductions,
+  markPlayerDisconnected,
+  rebindPlayerSocket,
+  expireDisconnectIfStillPending,
+  getDueDisconnectExpiries
+} = require('./lib/redisRooms.cjs');
 
 // Initialize Express app
 const app = express();
@@ -71,15 +86,19 @@ redisClient.on('error', (err) => {
   console.error('Redis Client Error:', err);
 });
 
-// Connect to Redis
-(async () => {
-  try {
+// Connect to Redis helper (idempotent for server startup and tests)
+async function ensureRedisConnected() {
+  if (!redisClient.isOpen) {
     await redisClient.connect();
     console.log('Connected to Redis');
-  } catch (err) {
-    console.error('Failed to connect to Redis on startup:', err);
   }
-})();
+}
+
+if (require.main === module) {
+  ensureRedisConnected().catch((err) => {
+    console.error('Failed to connect to Redis on startup:', err);
+  });
+}
 
 // Initialize Supabase client
 const supabaseUrl = process.env.VITE_SUPABASE_URL || 'https://your-supabase-url.supabase.co';
@@ -89,8 +108,118 @@ const supabase = createClient(supabaseUrl, supabaseKey);
 // Store active players waiting for a match
 const waitingPlayers = new Map();
 
-// Store active game rooms
-const gameRooms = new Map();
+// In-memory lock map for serializing concurrent startGame calls in this process
+const startGameLocks = new Map();
+
+// Runtime clock & grace-period configuration (injectable for deterministic tests)
+let activeGracePeriodMs = GRACE_PERIOD_MS;
+let activeNowFn = () => Date.now();
+const pendingGraceTimers = new Set();
+let expirySweepTimer = null;
+
+async function handleGracePeriodExpiry(roomCode, oldSocketId, disconnectToken) {
+  const result = await expireDisconnectIfStillPending(redisClient, roomCode, {
+    oldSocketId,
+    disconnectToken,
+    nowMs: activeNowFn()
+  }, ROOM_SAFETY_TTL_SECONDS);
+
+  if (!result.expired) {
+    return result;
+  }
+
+  const gameRoom = result.room;
+  const expiredPlayer = result.player;
+  const gameId = `game_${gameRoom.roomCode}`;
+
+  // Only mark associated running battle abandoned after grace period actually expires
+  const runningBattles = await getAllRunningBattles();
+  let updated = false;
+  for (const battle of runningBattles) {
+    const matchesBattleId = gameRoom.battleId && battle.id === gameRoom.battleId;
+    const matchesRoomCode = battle.roomCode && normalizeRoomCode(battle.roomCode) === gameRoom.roomCode;
+    const matchesPlayer = expiredPlayer && (
+      (battle.creator && battle.creator.userId === expiredPlayer.userId) ||
+      (battle.opponent && battle.opponent.userId === expiredPlayer.userId)
+    );
+    if (matchesBattleId || matchesRoomCode || matchesPlayer) {
+      battle.status = 'abandoned';
+      await addRunningBattle(battle);
+      updated = true;
+    }
+  }
+  if (updated) {
+    const updatedRunningBattles = await getAllRunningBattles();
+    io.emit('runningBattlesUpdate', { runningBattles: updatedRunningBattles });
+  }
+
+  updateGameInSupabase(gameRoom);
+
+  const payload = {
+    roomCode: gameRoom.roomCode,
+    userId: expiredPlayer?.userId,
+    username: expiredPlayer?.username,
+    message: `${expiredPlayer?.username || 'Opponent'} did not reconnect within 30 seconds. Match abandoned.`
+  };
+
+  io.to(gameId).emit('roomAbandoned', payload);
+  io.to(gameId).emit('playerLeft', payload);
+
+  for (const p of gameRoom.players || []) {
+    if (p.connected && p.socketId) {
+      io.to(p.socketId).emit('roomAbandoned', payload);
+      io.to(p.socketId).emit('playerLeft', payload);
+    }
+  }
+
+  return result;
+}
+
+async function processDueDisconnectExpiries() {
+  if (!redisClient.isOpen) return [];
+  const due = await getDueDisconnectExpiries(redisClient, activeNowFn());
+  const results = [];
+  for (const item of due) {
+    try {
+      const res = await handleGracePeriodExpiry(item.roomCode, item.oldSocketId, item.disconnectToken);
+      results.push(res);
+    } catch (err) {
+      console.error('Error processing due disconnect expiry:', err);
+    }
+  }
+  return results;
+}
+
+// Acquire in-process locks in deterministic sorted order to prevent deadlocks
+async function withStartGameLocks(keys, fn) {
+  const uniqueSortedKeys = [...new Set(keys)].sort();
+  const releases = [];
+
+  for (const key of uniqueSortedKeys) {
+    const previous = startGameLocks.get(key) || Promise.resolve();
+    let release;
+    const current = new Promise((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    startGameLocks.set(key, chained);
+    await previous;
+    releases.push(() => {
+      release();
+      if (startGameLocks.get(key) === chained) {
+        startGameLocks.delete(key);
+      }
+    });
+  }
+
+  try {
+    return await fn();
+  } finally {
+    for (let i = releases.length - 1; i >= 0; i--) {
+      releases[i]();
+    }
+  }
+}
 
 // Use Redis for persistence of battles
 // Redis keys: 'openBattles', 'runningBattles' (as hashes)
@@ -112,7 +241,7 @@ setInterval(async () => {
   } catch (err) {
     console.error('[CLEANUP] Error during running battles cleanup:', err);
   }
-}, 10 * 60 * 1000); // Every 10 minutes
+}, 10 * 60 * 1000).unref(); // Every 10 minutes
 
 // Helper functions for Redis CRUD
 async function addOpenBattle(battle) {
@@ -151,7 +280,7 @@ setInterval(async () => {
   } catch (e) {
     console.error('Error during running battles cleanup:', e);
   }
-}, 60 * 1000); // Every minute
+}, 60 * 1000).unref(); // Every minute
 
 async function getAllRunningBattles() {
   const all = await redisClient.hGetAll('runningBattles');
@@ -201,14 +330,43 @@ function generateBattleId() {
   return uuidv4();
 }
 
+// Socket.IO handshake authentication middleware using Supabase Auth
+io.use(async (socket, next) => {
+  try {
+    const authHeader = socket.handshake?.headers?.authorization;
+    const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : null;
+    const rawToken = socket.handshake?.auth?.token || bearerToken;
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+
+    if (!token) {
+      return next(new Error('Authentication required: missing access token.'));
+    }
+
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data || !data.user || !data.user.id) {
+      return next(new Error('Authentication failed: invalid or expired access token.'));
+    }
+
+    socket.data.userId = data.user.id;
+    socket.data.userEmail = data.user.email || null;
+    return next();
+  } catch (err) {
+    console.error('Socket authentication error:', err);
+    return next(new Error('Authentication failed: unable to verify token.'));
+  }
+});
+
 // Socket.IO connection handling
 io.on('connection', (socket) => {
-  console.log(`User connected: ${socket.id}`);
+  console.log(`User connected: ${socket.id} (userId: ${socket.data.userId})`);
 
   // --- CREATE BATTLE ---
-  socket.on('createBattle', async ({ userId, username, entryFee, comment }) => {
+  socket.on('createBattle', async ({ username, entryFee, comment }) => {
     try {
-      console.log(`User ${username} is creating a battle with entry fee: ${entryFee}`);
+      const userId = socket.data.userId;
+      console.log(`User ${username} (${userId}) is creating a battle with entry fee: ${entryFee}`);
       // Check creator's wallet balance
       const { data: wallet, error: walletError } = await supabase
         .from('wallets')
@@ -254,12 +412,17 @@ io.on('connection', (socket) => {
   });
 
   // --- JOIN BATTLE ---
-  socket.on('joinBattle', async ({ battleId, userId, username }) => {
+  socket.on('joinBattle', async ({ battleId, username }) => {
     try {
-      console.log(`User ${username} is trying to join battle: ${battleId}`);
+      const userId = socket.data.userId;
+      console.log(`User ${username} (${userId}) is trying to join battle: ${battleId}`);
       const battle = await getOpenBattleById(battleId);
       if (!battle || battle.status !== 'open') {
         socket.emit('battleError', { message: 'Battle not found or already joined.' });
+        return;
+      }
+      if (battle.creator && battle.creator.userId === userId) {
+        socket.emit('battleError', { message: 'You cannot join your own battle.' });
         return;
       }
       
@@ -344,12 +507,23 @@ io.on('connection', (socket) => {
   });
 
   // --- CANCEL MATCH (NEW) ---
-  socket.on('cancelMatch', async ({ battleId, roomCode, userId, username }) => {
+  socket.on('cancelMatch', async ({ battleId, roomCode, username }) => {
     try {
+      const userId = socket.data.userId;
       let matchedBattle = await getMatchedBattleById(battleId);
       let cancelled = false;
       let gameId = roomCode ? `game_${roomCode}` : null;
       if (matchedBattle) {
+        const isParticipant =
+          (matchedBattle.creator && matchedBattle.creator.userId === userId) ||
+          (matchedBattle.opponent && matchedBattle.opponent.userId === userId);
+        if (!isParticipant) {
+          socket.emit('battleError', { message: 'You are not authorized to cancel this match.' });
+          return;
+        }
+        if (roomCode) {
+          await deleteRoom(redisClient, roomCode);
+        }
         await removeMatchedBattle(battleId);
         // Notify both players
         if (matchedBattle.creator && matchedBattle.creator.socketId) {
@@ -362,12 +536,7 @@ io.on('connection', (socket) => {
             message: `Match cancelled by ${username || 'opponent'}.`
           });
         }
-        if (gameId && gameRooms.has(gameId)) {
-          gameRooms.delete(gameId);
-          cancelled = true;
-        } else {
-          cancelled = true;
-        }
+        cancelled = true;
       }
       if (cancelled) {
         // Emit updates to all clients
@@ -385,7 +554,8 @@ io.on('connection', (socket) => {
   });
 
   // --- DELETE BATTLE ---
-  socket.on('deleteBattle', async ({ battleId, userId }) => {
+  socket.on('deleteBattle', async ({ battleId }) => {
+    const userId = socket.data.userId;
     console.log(`User ${userId} is trying to delete battle: ${battleId}`);
     const battle = await getOpenBattleById(battleId);
     if (!battle) {
@@ -406,60 +576,125 @@ io.on('connection', (socket) => {
   
   // --- START GAME FROM OPEN BATTLE ---
   socket.on('startGame', async ({ battleId, roomCode }) => {
-    console.log(`Starting game for battle ${battleId} with room code ${roomCode}`);
-    const battle = await getRunningBattleById(battleId);
-    if (!battle) {
-      socket.emit('battleError', { message: 'Battle not found or not in running state.' });
+    const userId = socket.data.userId;
+    const normalizedRoomCode = typeof roomCode === 'string' ? roomCode.trim().toUpperCase() : '';
+    if (!battleId || !normalizedRoomCode) {
+      socket.emit('battleError', { message: 'Missing battleId or roomCode.' });
       return;
     }
-    
-    // Create a game room entry
-    const gameId = `game_${roomCode}`;
-    const gameRoom = {
-      roomCode,
-      betAmount: battle.entryFee,
-      status: 'created',
-      createdAt: new Date().toISOString(),
-      players: [
-        {
-          userId: battle.creator.userId,
-          username: battle.creator.username,
-          socketId: battle.creator.socketId,
-          ready: false
-        },
-        {
-          userId: battle.opponent.userId,
-          username: battle.opponent.username,
-          socketId: battle.opponent.socketId,
-          ready: false
+
+    await withStartGameLocks([`battle:${battleId}`, `room:${normalizedRoomCode}`], async () => {
+      console.log(`User ${userId} starting game for battle ${battleId} with room code ${normalizedRoomCode}`);
+      const battle = await getRunningBattleById(battleId);
+      if (!battle) {
+        socket.emit('battleError', { message: 'Battle not found or not in running state.' });
+        return;
+      }
+
+      const isParticipant =
+        (battle.creator && battle.creator.userId === userId) ||
+        (battle.opponent && battle.opponent.userId === userId);
+      if (!isParticipant) {
+        socket.emit('battleError', { message: 'You are not authorized to start this game.' });
+        return;
+      }
+
+      if (battle.roomCode && String(battle.roomCode).trim().toUpperCase() !== normalizedRoomCode) {
+        socket.emit('battleError', { message: 'Room code does not match this battle.' });
+        return;
+      }
+
+      const existingRoom = await getRoom(redisClient, normalizedRoomCode);
+      if (existingRoom) {
+        if (existingRoom.battleId !== battleId) {
+          socket.emit('battleError', { message: 'Room code is already associated with a different battle or room.' });
+          return;
         }
-      ]
-    };
-    
-    gameRooms.set(gameId, gameRoom);
-    
-    // Notify both players to join the game room
-    io.to(battle.creator.socketId).emit('gameCreated', { 
-      roomCode,
-      betAmount: battle.entryFee,
-      opponent: {
-        userId: battle.opponent.userId,
-        username: battle.opponent.username
+
+        // Idempotent repeat: preserve existing room and player ready states
+        io.to(battle.creator.socketId).emit('gameCreated', {
+          roomCode: existingRoom.roomCode,
+          betAmount: existingRoom.betAmount,
+          opponent: {
+            userId: battle.opponent.userId,
+            username: battle.opponent.username
+          }
+        });
+        io.to(battle.opponent.socketId).emit('gameCreated', {
+          roomCode: existingRoom.roomCode,
+          betAmount: existingRoom.betAmount,
+          opponent: {
+            userId: battle.creator.userId,
+            username: battle.creator.username
+          }
+        });
+        return;
       }
-    });
-    
-    io.to(battle.opponent.socketId).emit('gameCreated', {
-      roomCode,
-      betAmount: battle.entryFee,
-      opponent: {
-        userId: battle.creator.userId,
-        username: battle.creator.username
+
+      // Ensure no other running battle already claims this roomCode
+      const allRunning = await getAllRunningBattles();
+      const conflictingBattle = allRunning.find(
+        (b) => b.id !== battleId && b.roomCode && String(b.roomCode).trim().toUpperCase() === normalizedRoomCode
+      );
+      if (conflictingBattle) {
+        socket.emit('battleError', { message: 'Room code is already associated with a different battle.' });
+        return;
       }
+
+      // Bind roomCode to battle if not already set so subsequent calls must match it
+      if (!battle.roomCode) {
+        battle.roomCode = normalizedRoomCode;
+        await addRunningBattle(battle);
+      }
+
+      const gameRoom = {
+        battleId,
+        roomCode: normalizedRoomCode,
+        betAmount: battle.entryFee,
+        status: 'created',
+        createdAt: new Date().toISOString(),
+        players: [
+          {
+            userId: battle.creator.userId,
+            username: battle.creator.username,
+            socketId: battle.creator.socketId,
+            ready: false
+          },
+          {
+            userId: battle.opponent.userId,
+            username: battle.opponent.username,
+            socketId: battle.opponent.socketId,
+            ready: false
+          }
+        ]
+      };
+
+      await saveNewRoom(redisClient, gameRoom);
+
+      // Notify both players to join the game room
+      io.to(battle.creator.socketId).emit('gameCreated', {
+        roomCode: normalizedRoomCode,
+        betAmount: battle.entryFee,
+        opponent: {
+          userId: battle.opponent.userId,
+          username: battle.opponent.username
+        }
+      });
+
+      io.to(battle.opponent.socketId).emit('gameCreated', {
+        roomCode: normalizedRoomCode,
+        betAmount: battle.entryFee,
+        opponent: {
+          userId: battle.creator.userId,
+          username: battle.creator.username
+        }
+      });
     });
   });
 
   // Handle player joining the matchmaking queue
-  socket.on('joinMatchmaking', async ({ userId, username, betAmount }) => {
+  socket.on('joinMatchmaking', async ({ username, betAmount }) => {
+    const userId = socket.data.userId;
     console.log(`Player ${username} (${userId}) joined matchmaking with bet amount: ${betAmount}`);
     
     // Check if there's a player waiting with the same bet amount
@@ -494,18 +729,29 @@ io.on('connection', (socket) => {
   });
 
   // Handle room code creation by the designated player
-  socket.on('createRoomCode', (payload) => {
+  socket.on('createRoomCode', async (payload) => {
     console.log('SERVER createRoomCode payload:', payload);
-    const { userId, username, roomCode, opponentId, opponentSocketId, betAmount } = payload;
-    console.log(`Player ${username} created room code: ${roomCode} with betAmount: ${betAmount}`);
-    
-    // Create a game room
-    const gameId = `game_${roomCode}`;
-    
-    // Store game room info with explicit bet amount
+    const userId = socket.data.userId;
+    const { username, roomCode, opponentId, opponentSocketId, betAmount } = payload;
+    const normalizedRoomCode = normalizeRoomCode(roomCode);
+    if (!normalizedRoomCode) {
+      socket.emit('roomError', { message: 'Invalid room code.' });
+      return;
+    }
+
+    console.log(`Player ${username} created room code: ${normalizedRoomCode} with betAmount: ${betAmount}`);
+
+    const gameId = `game_${normalizedRoomCode}`;
+    const existingRoom = await getRoom(redisClient, normalizedRoomCode);
+    if (existingRoom && existingRoom.status !== 'abandoned' && existingRoom.status !== 'cancelled') {
+      socket.emit('roomError', { message: 'Room code already exists.' });
+      return;
+    }
+
+    // Store game room info in Redis with explicit bet amount
     console.log('Creating game room with betAmount:', betAmount);
-    gameRooms.set(gameId, {
-      roomCode,
+    await saveNewRoom(redisClient, {
+      roomCode: normalizedRoomCode,
       betAmount: parseInt(betAmount) || 0, // Ensure betAmount is set as a number
       players: [
         { userId, username, socketId: socket.id, ready: false, isCreator: true },
@@ -514,551 +760,439 @@ io.on('connection', (socket) => {
       status: 'waiting',
       createdAt: new Date().toISOString()
     });
-    
+
     // Join the creator to the room
     socket.join(gameId);
-    
+
     // Notify creator that room was created
-    socket.emit('roomCreated', { 
-      roomCode,
+    socket.emit('roomCreated', {
+      roomCode: normalizedRoomCode,
       message: 'Room created. Waiting for opponent to join...'
     });
 
     // Notify opponent directly using their socketId
     if (opponentSocketId) {
-      console.log('Emitting roomCodeAvailable to', opponentSocketId, 'with code', roomCode);
+      console.log('Emitting roomCodeAvailable to', opponentSocketId, 'with code', normalizedRoomCode);
       io.to(opponentSocketId).emit('roomCodeAvailable', {
-        roomCode,
+        roomCode: normalizedRoomCode,
         message: 'Opponent has created the room. Please join using the code.'
       });
     }
   });
-  
+
   // Handle opponent joining with the room code
-  socket.on('joinWithRoomCode', ({ userId, username, roomCode }) => {
-    console.log(`Player ${username} joining with room code: ${roomCode}`);
-    
-    const gameId = `game_${roomCode}`;
-    const gameRoom = gameRooms.get(gameId);
-    
-    if (!gameRoom) {
-      socket.emit('roomError', { message: 'Room not found. Please check the room code.' });
+  socket.on('joinWithRoomCode', async ({ username, roomCode }) => {
+    const userId = socket.data.userId;
+    const normalizedRoomCode = normalizeRoomCode(roomCode);
+    console.log(`Player ${username} (${userId}) joining with room code: ${normalizedRoomCode}`);
+
+    const gameId = `game_${normalizedRoomCode}`;
+    const joinResult = await joinRoomAtomic(redisClient, normalizedRoomCode, {
+      userId,
+      username,
+      socketId: socket.id
+    });
+
+    if (!joinResult.ok) {
+      if (joinResult.reason === 'ROOM_NOT_FOUND') {
+        socket.emit('roomError', { message: 'Room not found. Please check the room code.' });
+      } else if (joinResult.reason === 'ROOM_FULL') {
+        socket.emit('roomError', { message: 'Room is already full.' });
+      } else {
+        socket.emit('roomError', { message: 'Cannot join this room.' });
+      }
       return;
     }
-    
-    // Update opponent info and preserve all properties (including betAmount)
-    gameRooms.set(gameId, {
-      ...gameRoom,
-      players: [
-        gameRoom.players[0],
-        { userId, username, socketId: socket.id, ready: false, isCreator: false }
-      ]
-    });
-    // Log the updated gameRoom after join
-    console.log('After joinWithRoomCode, gameRoom:', JSON.stringify(gameRooms.get(gameId)));
-    
+
+    const gameRoom = joinResult.room;
+    console.log('After joinWithRoomCode, gameRoom:', JSON.stringify(gameRoom));
+
     // Join the player to the socket room
     socket.join(gameId);
-    
+
     // Notify both players that they're in the same room
-    io.to(gameRoom.players[0].socketId).emit('opponentJoined', { 
-      opponent: { userId, username }
-    });
-    
-    socket.emit('roomJoined', { 
-      roomCode,
-      opponent: { 
-        userId: gameRoom.players[0].userId, 
-        username: gameRoom.players[0].username 
+    if (gameRoom.players[0] && gameRoom.players[0].socketId) {
+      io.to(gameRoom.players[0].socketId).emit('opponentJoined', {
+        opponent: { userId, username }
+      });
+    }
+
+    socket.emit('roomJoined', {
+      roomCode: normalizedRoomCode,
+      opponent: {
+        userId: gameRoom.players[0].userId,
+        username: gameRoom.players[0].username
       }
     });
   });
 
   // Handle player ready status
-  socket.on('playerReady', async ({ roomCode, userId, username }) => {
-    const gameId = `game_${roomCode}`;
-    let gameRoom = gameRooms.get(gameId);
+  socket.on('playerReady', async ({ roomCode, username }) => {
+    const userId = socket.data.userId;
+    const normalizedRoomCode = normalizeRoomCode(roomCode);
+    const gameId = `game_${normalizedRoomCode}`;
 
-    console.log('Initial gameRoom state:', JSON.stringify(gameRoom));
     console.log('Player ready event from userId:', userId, 'username:', username);
 
-    if (gameRoom) {
-      // Update player ready status - first try to find by socketId
-      let playerIndex = gameRoom.players.findIndex(p => p.socketId === socket.id);
-      
-      // If not found by socketId, try to find by userId (more reliable)
-      if (playerIndex === -1 && userId) {
-        playerIndex = gameRoom.players.findIndex(p => p.userId === userId);
-        console.log('Found player by userId at index:', playerIndex);
+    const readyResult = await markPlayerReadyAndClaimDeductions(redisClient, normalizedRoomCode, {
+      userId,
+      socketId: socket.id
+    });
+
+    if (!readyResult.ok) {
+      console.log('playerReady rejected or room missing:', readyResult.reason);
+      return;
+    }
+
+    const gameRoom = readyResult.room;
+    const playerIndex = readyResult.playerIndex;
+    const allPlayersReady = readyResult.allPlayersReady;
+    const shouldDeduct = readyResult.shouldDeduct;
+
+    console.log(`Player ${gameRoom.players[playerIndex].username} (${gameRoom.players[playerIndex].userId}) is now ready`);
+    console.log('Updated gameRoom after ready:', JSON.stringify(gameRoom));
+    console.log('All players ready:', allPlayersReady);
+
+    const currentPlayer = gameRoom.players[playerIndex];
+    const opponentIndex = playerIndex === 0 ? 1 : 0;
+    const opponent = gameRoom.players[opponentIndex];
+
+    const readyStatusUpdate = {
+      roomCode: normalizedRoomCode,
+      currentPlayer: {
+        userId: currentPlayer.userId,
+        username: currentPlayer.username,
+        isReady: currentPlayer.ready,
+        isCreator: currentPlayer.isCreator
+      },
+      opponent: {
+        userId: opponent.userId,
+        username: opponent.username,
+        isReady: opponent.ready,
+        isCreator: opponent.isCreator
+      },
+      allPlayersReady,
+      timestamp: new Date().toISOString()
+    };
+
+    console.log('Sending direct ready status update:', JSON.stringify(readyStatusUpdate));
+
+    if (currentPlayer.socketId) {
+      io.to(currentPlayer.socketId).emit('directReadyUpdate', readyStatusUpdate);
+    }
+    if (opponent.socketId) {
+      io.to(opponent.socketId).emit('directReadyUpdate', readyStatusUpdate);
+    }
+    io.to(gameId).emit('directReadyUpdate', readyStatusUpdate);
+
+    if (allPlayersReady) {
+      console.log('Both players ready, starting game process');
+
+      // Store game in Supabase
+      storeGameInSupabase(gameRoom);
+
+      // Process wallet deductions for both players (only on the single atomic Redis claim)
+      try {
+        const betAmount = parseInt(gameRoom.betAmount) || 0;
+        console.log(`Processing wallet deductions for bet amount: ${betAmount}`);
+
+        if (betAmount > 0 && shouldDeduct) {
+          for (const player of gameRoom.players) {
+            try {
+              const { data: walletData, error: walletError } = await supabase
+                .from('wallets')
+                .select('balance')
+                .eq('user_id', player.userId)
+                .single();
+
+              if (walletError) {
+                console.error(`Error fetching wallet for user ${player.userId}:`, walletError);
+                continue;
+              }
+
+              const currentBalance = walletData?.balance || 0;
+              console.log(`Current balance for ${player.username} (${player.userId}): ${currentBalance}`);
+
+              if (currentBalance < betAmount) {
+                console.error(`User ${player.username} (${player.userId}) doesn't have enough balance. Has: ${currentBalance}, Needs: ${betAmount}`);
+                if (player.socketId) {
+                  io.to(player.socketId).emit('walletError', {
+                    message: `You don't have enough balance to join this game. You need ₹${betAmount} but have ₹${currentBalance}.`
+                  });
+                }
+                continue;
+              }
+
+              const newBalance = currentBalance - betAmount;
+              const { error: updateError } = await supabase
+                .from('wallets')
+                .update({ balance: newBalance })
+                .eq('user_id', player.userId);
+
+              if (updateError) {
+                console.error(`Error updating wallet for user ${player.userId}:`, updateError);
+                continue;
+              } else {
+                console.log(`Successfully deducted ${betAmount} from ${player.username}'s wallet. New balance: ${newBalance}`);
+                const balanceAfter = newBalance;
+
+                const { error: transactionError } = await supabase
+                  .from('wallet_transactions')
+                  .insert({
+                    user_id: player.userId,
+                    amount: betAmount,
+                    type: 'bet',
+                    description: `Entry fee for Ludo game ${gameRoom.roomCode}`,
+                    status: 'completed',
+                    created_at: new Date().toISOString(),
+                    balance_after: balanceAfter
+                  });
+
+                if (transactionError) {
+                  console.error(`Error recording transaction for user ${player.userId}:`, transactionError);
+                } else {
+                  console.log(`Successfully recorded transaction for ${player.username}`);
+                }
+              }
+            } catch (err) {
+              console.error(`Unexpected error processing wallet for user ${player.userId}:`, err);
+            }
+          }
+        } else {
+          console.log('No bet amount to deduct or deductions already claimed, skipping wallet deductions');
+        }
+      } catch (err) {
+        console.error('Error processing wallet deductions:', err);
       }
-      
-      if (playerIndex !== -1) {
-        // Update the player's ready status
-        gameRoom.players[playerIndex].ready = true;
-        console.log(`Player ${gameRoom.players[playerIndex].username} (${gameRoom.players[playerIndex].userId}) is now ready`);
-        
-        // Log the current ready status of all players
-        console.log('Current ready status:');
-        gameRoom.players.forEach((player, idx) => {
-          console.log(`Player ${idx}: ${player.username} (${player.userId}) - Ready: ${player.ready}`);
-        });
-        
-        // Find the opponent player
-        const initialOpponentIndex = playerIndex === 0 ? 1 : 0;
-        const initialOpponent = gameRoom.players[initialOpponentIndex];
-        console.log(`Opponent is player ${initialOpponentIndex}: ${initialOpponent.username} (${initialOpponent.userId}) - Ready: ${initialOpponent.ready}`);
-        
-        // Save the updated gameRoom back to the Map
-        gameRooms.set(gameId, gameRoom);
 
-        // Re-fetch the latest gameRoom
-        gameRoom = gameRooms.get(gameId);
-        console.log('Updated gameRoom after ready:', JSON.stringify(gameRoom));
+      const gameBetAmount = parseInt(gameRoom.betAmount) || 0;
+      console.log('Sending gameStart with betAmount:', gameBetAmount);
 
-        // Check if both players are ready
-        const allPlayersReady = gameRoom.players.every(p => p.ready);
-        console.log('All players ready:', allPlayersReady);
-
-        // CRITICAL FIX: Use a more direct approach to ensure ready status synchronization
-        // Get the current player and opponent
-        const currentPlayer = gameRoom.players[playerIndex];
-        const opponentIndex = playerIndex === 0 ? 1 : 0;
-        const opponent = gameRoom.players[opponentIndex];
-        
-        console.log(`Current player: ${currentPlayer.username} (${currentPlayer.userId}) - Ready: ${currentPlayer.ready}`);
-        console.log(`Opponent: ${opponent.username} (${opponent.userId}) - Ready: ${opponent.ready}`);
-        
-        // Create a simple, direct ready status update
-        const readyStatusUpdate = {
-          roomCode: roomCode,
-          currentPlayer: {
-            userId: currentPlayer.userId,
-            username: currentPlayer.username,
-            isReady: currentPlayer.ready,
-            isCreator: currentPlayer.isCreator
-          },
+      if (gameRoom.players[0] && gameRoom.players[0].socketId) {
+        io.to(gameRoom.players[0].socketId).emit('gameStart', {
+          message: 'Both players are ready! Game is starting...',
+          gameId: gameRoom.roomCode,
+          roomCode: gameRoom.roomCode,
+          betAmount: gameBetAmount,
           opponent: {
-            userId: opponent.userId,
-            username: opponent.username,
-            isReady: opponent.ready,
-            isCreator: opponent.isCreator
-          },
-          allPlayersReady: gameRoom.players.every(p => p.ready),
-          timestamp: new Date().toISOString()
-        };
-        
-        console.log('Sending direct ready status update:', JSON.stringify(readyStatusUpdate));
-        
-        // Send to BOTH players directly - don't rely on room messaging
-        if (currentPlayer.socketId) {
-          console.log(`Sending update directly to current player: ${currentPlayer.username}`);
-          io.to(currentPlayer.socketId).emit('directReadyUpdate', readyStatusUpdate);
-        }
-        
-        if (opponent.socketId) {
-          console.log(`Sending update directly to opponent: ${opponent.username}`);
-          io.to(opponent.socketId).emit('directReadyUpdate', readyStatusUpdate);
-        }
-        
-        // Also broadcast to the room as a fallback
-        io.to(gameId).emit('directReadyUpdate', readyStatusUpdate);
+            userId: gameRoom.players[1].userId,
+            username: gameRoom.players[1].username
+          }
+        });
+      }
 
-        if (allPlayersReady) {
-          console.log('Both players ready, starting game process');
-          // Set game status to active
-          gameRoom.status = 'active';
-          gameRooms.set(gameId, gameRoom);
-          
-          // Store game in Supabase
-          storeGameInSupabase(gameRoom);
-          
-          // Process wallet deductions for both players
-          try {
-            // Get the bet amount from the game room
-            const betAmount = parseInt(gameRoom.betAmount) || 0;
-            console.log(`Processing wallet deductions for bet amount: ${betAmount}`);
-            
-            // Only proceed with deductions if there's a bet amount and deductions haven't happened yet
-            if (betAmount > 0 && !gameRoom.deductionsProcessed) {
-              // Mark that deductions are being processed to prevent double deductions
-              gameRoom.deductionsProcessed = true;
-              gameRooms.set(gameId, gameRoom);
-              
-              // Deduct from both players' wallets
-              for (const player of gameRoom.players) {
-                try {
-                  // Get the player's current wallet balance
-                  const { data: walletData, error: walletError } = await supabase
-                    .from('wallets')
-                    .select('balance')
-                    .eq('user_id', player.userId)
-                    .single();
-                  
-                  if (walletError) {
-                    console.error(`Error fetching wallet for user ${player.userId}:`, walletError);
-                    continue; // Skip this player but continue with the game
-                  }
-                  
-                  const currentBalance = walletData?.balance || 0;
-                  console.log(`Current balance for ${player.username} (${player.userId}): ${currentBalance}`);
-                  
-                  // Check if player has enough balance
-                  if (currentBalance < betAmount) {
-                    console.error(`User ${player.username} (${player.userId}) doesn't have enough balance. Has: ${currentBalance}, Needs: ${betAmount}`);
-                    // Send an error message to this player
-                    if (player.socketId) {
-                      io.to(player.socketId).emit('walletError', {
-                        message: `You don't have enough balance to join this game. You need ₹${betAmount} but have ₹${currentBalance}.`
-                      });
-                    }
-                    continue; // Skip this player but continue with the game
-                  }
-                  
-                  // Update the wallet with the new balance
-                  const newBalance = currentBalance - betAmount;
-                  const { error: updateError } = await supabase
-                    .from('wallets')
-                    .update({ balance: newBalance })
-                    .eq('user_id', player.userId);
-                  
-                  if (updateError) {
-                    console.error(`Error updating wallet for user ${player.userId}:`, updateError);
-                    continue; // Skip transaction recording if wallet update failed
-                  } else {
-                    console.log(`Successfully deducted ${betAmount} from ${player.username}'s wallet. New balance: ${newBalance}`);
-                    
-                    // Calculate balance after transaction for history
-                    const balanceAfter = newBalance;
-                    
-                    // Record the transaction in the wallet_transactions table
-                    const { error: transactionError } = await supabase
-                      .from('wallet_transactions')
-                      .insert({
-                        user_id: player.userId,
-                        amount: betAmount, // Store as positive amount
-                        type: 'bet', // Using 'bet' which is an allowed type based on the schema
-                        description: `Entry fee for Ludo game ${gameRoom.roomCode}`,
-                        status: 'completed',
-                        created_at: new Date().toISOString(),
-                        balance_after: balanceAfter // Add the balance after transaction
-                      });
-                    
-                    if (transactionError) {
-                      console.error(`Error recording transaction for user ${player.userId}:`, transactionError);
-                    } else {
-                      console.log(`Successfully recorded transaction for ${player.username}`);
-                    }
-                  }
-                } catch (err) {
-                  console.error(`Unexpected error processing wallet for user ${player.userId}:`, err);
-                }
-              }
-            } else {
-              console.log('No bet amount to deduct, skipping wallet deductions');
-            }
-          } catch (err) {
-            console.error('Error processing wallet deductions:', err);
+      if (gameRoom.players[1] && gameRoom.players[1].socketId) {
+        io.to(gameRoom.players[1].socketId).emit('gameStart', {
+          message: 'Both players are ready! Game is starting...',
+          gameId: gameRoom.roomCode,
+          roomCode: gameRoom.roomCode,
+          betAmount: gameBetAmount,
+          opponent: {
+            userId: gameRoom.players[0].userId,
+            username: gameRoom.players[0].username
           }
-          
-          // Create game start payload with proper bet amount
-          const gameBetAmount = parseInt(gameRoom.betAmount) || 0;
-          console.log('Sending gameStart with betAmount:', gameBetAmount);
-          
-          // CRITICAL FIX: Send direct game start events to both players
-          // This ensures both players receive the event regardless of socket room issues
-          
-          // Send to player 0 with player 1 as opponent
-          if (gameRoom.players[0] && gameRoom.players[0].socketId) {
-            const player0Payload = {
-              message: 'Both players are ready! Game is starting...',
-              gameId: gameRoom.roomCode,
-              roomCode: gameRoom.roomCode,
-              betAmount: gameBetAmount,
-              opponent: {
-                userId: gameRoom.players[1].userId,
-                username: gameRoom.players[1].username
-              }
-            };
-            console.log(`Sending gameStart directly to player 0 (${gameRoom.players[0].username})`);
-            io.to(gameRoom.players[0].socketId).emit('gameStart', player0Payload);
-          }
-          
-          // Send to player 1 with player 0 as opponent
-          if (gameRoom.players[1] && gameRoom.players[1].socketId) {
-            const player1Payload = {
-              message: 'Both players are ready! Game is starting...',
-              gameId: gameRoom.roomCode,
-              roomCode: gameRoom.roomCode,
-              betAmount: gameBetAmount,
-              opponent: {
-                userId: gameRoom.players[0].userId,
-                username: gameRoom.players[0].username
-              }
-            };
-            console.log(`Sending gameStart directly to player 1 (${gameRoom.players[1].username})`);
-            io.to(gameRoom.players[1].socketId).emit('gameStart', player1Payload);
-          }
-          
-          // Also broadcast to the room as a fallback
-          console.log('Broadcasting gameStart to room as fallback');
-          io.to(gameId).emit('gameStart', {
-            message: 'Both players are ready! Game is starting...',
-            gameId: gameRoom.roomCode,
-            roomCode: gameRoom.roomCode,
-            betAmount: gameBetAmount
-          });
-          
-          // Check if this game room is associated with a matched battle
-          // Look for a battle where one of the players is a creator or opponent
-          const matchedBattles = await getAllMatchedBattles();
-          const matchedBattle = matchedBattles.find(battle => 
-            (battle.creator && battle.creator.userId === gameRoom.players[0].userId) || 
-            (battle.creator && battle.creator.userId === gameRoom.players[1].userId) ||
-            (battle.opponent && battle.opponent.userId === gameRoom.players[0].userId) ||
-            (battle.opponent && battle.opponent.userId === gameRoom.players[1].userId)
-          );
-          
-          if (matchedBattle) {
-            console.log(`Found matched battle ${matchedBattle.id}, moving to running status`);
+        });
+      }
 
-            // --- Move matched battle to runningBattles in Redis ---
-            // Ensure all required fields for running battle
-            if (!matchedBattle.creator || !matchedBattle.creator.username) {
-              matchedBattle.creator = matchedBattle.creator || {};
-              matchedBattle.creator.username = gameRoom.players[0]?.username || matchedBattle.creator.username || 'Unknown';
-              matchedBattle.creator.userId = gameRoom.players[0]?.userId || matchedBattle.creator.userId;
-            }
-            if (!matchedBattle.opponent || !matchedBattle.opponent.username) {
-              matchedBattle.opponent = matchedBattle.opponent || {};
-              matchedBattle.opponent.username = gameRoom.players[1]?.username || matchedBattle.opponent.username || 'Unknown';
-              matchedBattle.opponent.userId = gameRoom.players[1]?.userId || matchedBattle.opponent.userId;
-            }
-            if (!matchedBattle.entryFee) {
-              matchedBattle.entryFee = gameRoom.betAmount || 0;
-            }
-            if (!matchedBattle.prize) {
-              matchedBattle.prize = Math.round(Number(matchedBattle.entryFee) * 1.95);
-            }
-            matchedBattle.status = 'running';
-            console.log('Adding to runningBattles:', JSON.stringify(matchedBattle));
-            await addRunningBattle(matchedBattle);
-            // Optionally remove from matchedBattles if you want strict separation
-            if (redisClient && redisClient.hDel) {
-              await redisClient.hDel('matchedBattles', matchedBattle.id);
-            }
-            // Check if we've already processed wallet deductions for this game
-            if (gameRoom.deductionsProcessed) {
-              console.log('Wallet deductions already processed, skipping duplicate deductions');
-            } else {
-              // Now that both players are ready, deduct entry fees
-              try {
-                // Ensure entryFee is a number
-                const entryFee = parseInt(matchedBattle.entryFee);
-                console.log(`Attempting to deduct ${entryFee} from both players`);
-                console.log('Creator ID:', matchedBattle.creator.userId);
-                console.log('Opponent ID:', matchedBattle.opponent.userId);
-                
-                // Mark that deductions are being processed to prevent double deductions
-                gameRoom.deductionsProcessed = true;
-                gameRooms.set(gameId, gameRoom);
-                
-                // Check the correct function name and parameter order in Supabase
-                console.log('Attempting to deduct from creator wallet with correct parameters');
-              
-                // Directly update wallet balance and record transaction
-                // 1. Get current wallet balance
-                const { data: creatorWallet, error: creatorWalletError } = await supabase
-                  .from('wallets')
-                  .select('balance')
-                  .eq('user_id', matchedBattle.creator.userId)
-                  .single();
-              
-                if (creatorWalletError) {
-                  console.error('Error fetching creator wallet:', creatorWalletError);
-                  throw new Error(`Failed to fetch creator wallet: ${creatorWalletError.message}`);
-                }
-                
-                // Check if creator has enough balance
-                if (creatorWallet.balance < entryFee) {
-                  console.error(`Creator ${matchedBattle.creator.username} doesn't have enough balance. Has: ${creatorWallet.balance}, Needs: ${entryFee}`);
-                  // Send an error message to the creator
-                  if (matchedBattle.creator.socketId) {
-                    io.to(matchedBattle.creator.socketId).emit('walletError', {
-                      message: `You don't have enough balance to join this game. You need ₹${entryFee} but have ₹${creatorWallet.balance}.`
-                    });
-                  }
-                  throw new Error(`Creator doesn't have enough balance`);
-                }
-                
-                // 2. Update wallet balance and total_bet_amount
-                const creatorNewBalance = creatorWallet.balance - entryFee;
-                const creatorCurrentBetAmount = Number(creatorWallet.total_bet_amount || 0);
-                const creatorNewBetAmount = creatorCurrentBetAmount + entryFee;
-                
-                const { error: creatorUpdateError } = await supabase
-                  .from('wallets')
-                  .update({ 
-                    balance: creatorNewBalance,
-                    total_bet_amount: creatorNewBetAmount
-                  })
-                  .eq('user_id', matchedBattle.creator.userId);
-              
-                if (creatorUpdateError) {
-                  console.error('Error updating creator wallet:', creatorUpdateError);
-                  throw new Error(`Failed to update creator wallet: ${creatorUpdateError.message}`);
-                }
-                
-                // 3. Record transaction in wallet_transactions table
-                const { error: creatorTransactionError } = await supabase
-                  .from('wallet_transactions')
-                  .insert({
-                    user_id: matchedBattle.creator.userId,
-                    amount: entryFee, // Store as positive amount
-                    type: 'bet', // Using 'bet' which is an allowed type based on the schema
-                    description: `Entry fee for Ludo game ${matchedBattle.id}`,
-                    status: 'completed',
-                    created_at: new Date().toISOString(),
-                    balance_after: creatorNewBalance // Add balance after transaction
-                  });
-              
-                if (creatorTransactionError) {
-                  console.error('Error recording creator transaction:', creatorTransactionError);
-                  // Don't throw here, just log the error
-                } else {
-                  console.log('Successfully recorded creator transaction');
-                }
-                
-                console.log('Creator deduction completed. New balance:', creatorNewBalance);
-                
-                // Repeat for opponent
-                // 1. Get current wallet balance
-                const { data: opponentWallet, error: opponentWalletError } = await supabase
-                  .from('wallets')
-                  .select('balance')
-                  .eq('user_id', matchedBattle.opponent.userId)
-                  .single();
-              
-                if (opponentWalletError) {
-                  console.error('Error fetching opponent wallet:', opponentWalletError);
-                  throw new Error(`Failed to fetch opponent wallet: ${opponentWalletError.message}`);
-                }
-                
-                // Check if opponent has enough balance
-                if (opponentWallet.balance < entryFee) {
-                  console.error(`Opponent ${matchedBattle.opponent.username} doesn't have enough balance. Has: ${opponentWallet.balance}, Needs: ${entryFee}`);
-                  // Send an error message to the opponent
-                  if (matchedBattle.opponent.socketId) {
-                    io.to(matchedBattle.opponent.socketId).emit('walletError', {
-                      message: `You don't have enough balance to join this game. You need ₹${entryFee} but have ₹${opponentWallet.balance}.`
-                    });
-                  }
-                  throw new Error(`Opponent doesn't have enough balance`);
-                }
-                
-                // 2. Update wallet balance and total_bet_amount
-                const opponentNewBalance = opponentWallet.balance - entryFee;
-                const opponentCurrentBetAmount = Number(opponentWallet.total_bet_amount || 0);
-                const opponentNewBetAmount = opponentCurrentBetAmount + entryFee;
-                
-                const { error: opponentUpdateError } = await supabase
-                  .from('wallets')
-                  .update({ 
-                    balance: opponentNewBalance,
-                    total_bet_amount: opponentNewBetAmount
-                  })
-                  .eq('user_id', matchedBattle.opponent.userId);
-              
-                if (opponentUpdateError) {
-                  console.error('Error updating opponent wallet:', opponentUpdateError);
-                  throw new Error(`Failed to update opponent wallet: ${opponentUpdateError.message}`);
-                }
-                
-                // 3. Record transaction in wallet_transactions table
-                const { error: opponentTransactionError } = await supabase
-                  .from('wallet_transactions')
-                  .insert({
-                    user_id: matchedBattle.opponent.userId,
-                    amount: entryFee, // Store as positive amount
-                    type: 'bet', // Using 'bet' which is an allowed type based on the schema
-                    description: `Entry fee for Ludo game ${matchedBattle.id}`,
-                    status: 'completed',
-                    created_at: new Date().toISOString(),
-                    balance_after: opponentNewBalance // Add balance after transaction
-                  });
-              
-                if (opponentTransactionError) {
-                  console.error('Error recording opponent transaction:', opponentTransactionError);
-                  // Don't throw here, just log the error
-                } else {
-                  console.log('Successfully recorded opponent transaction');
-                }
-                
-                console.log('Opponent deduction completed. New balance:', opponentNewBalance);
-                console.log(`Successfully deducted ${entryFee} from both players and recorded transactions`);
-              } catch (error) {
-                console.error('Error deducting wallet balances:', error.message);
-                // Continue with the game even if deduction fails
-              }
-            }
-          }
+      io.to(gameId).emit('gameStart', {
+        message: 'Both players are ready! Game is starting...',
+        gameId: gameRoom.roomCode,
+        roomCode: gameRoom.roomCode,
+        betAmount: gameBetAmount
+      });
+
+      const matchedBattles = await getAllMatchedBattles();
+      const matchedBattle = matchedBattles.find(battle =>
+        (battle.creator && battle.creator.userId === gameRoom.players[0].userId) ||
+        (battle.creator && battle.creator.userId === gameRoom.players[1].userId) ||
+        (battle.opponent && battle.opponent.userId === gameRoom.players[0].userId) ||
+        (battle.opponent && battle.opponent.userId === gameRoom.players[1].userId)
+      );
+
+      if (matchedBattle) {
+        console.log(`Found matched battle ${matchedBattle.id}, moving to running status`);
+
+        if (!matchedBattle.creator || !matchedBattle.creator.username) {
+          matchedBattle.creator = matchedBattle.creator || {};
+          matchedBattle.creator.username = gameRoom.players[0]?.username || matchedBattle.creator.username || 'Unknown';
+          matchedBattle.creator.userId = gameRoom.players[0]?.userId || matchedBattle.creator.userId;
+        }
+        if (!matchedBattle.opponent || !matchedBattle.opponent.username) {
+          matchedBattle.opponent = matchedBattle.opponent || {};
+          matchedBattle.opponent.username = gameRoom.players[1]?.username || matchedBattle.opponent.username || 'Unknown';
+          matchedBattle.opponent.userId = gameRoom.players[1]?.userId || matchedBattle.opponent.userId;
+        }
+        if (!matchedBattle.entryFee) {
+          matchedBattle.entryFee = gameRoom.betAmount || 0;
+        }
+        if (!matchedBattle.prize) {
+          matchedBattle.prize = Math.round(Number(matchedBattle.entryFee) * 1.95);
+        }
+        matchedBattle.status = 'running';
+        console.log('Adding to runningBattles:', JSON.stringify(matchedBattle));
+        await addRunningBattle(matchedBattle);
+        if (redisClient && redisClient.hDel) {
+          await redisClient.hDel('matchedBattles', matchedBattle.id);
+        }
+        if (gameRoom.deductionsProcessed) {
+          console.log('Wallet deductions already processed, skipping duplicate deductions');
         }
       }
     }
   });
 
-  // Handle player disconnection
+  // Handle secure reconnection into an existing game room
+  socket.on('rejoinRoom', async ({ roomCode } = {}) => {
+    try {
+      const userId = socket.data.userId;
+      const normalizedRoomCode = normalizeRoomCode(roomCode);
+      if (!normalizedRoomCode) {
+        socket.emit('rejoinError', {
+          reason: 'INVALID_ROOM_CODE',
+          message: 'Room code is required to rejoin.'
+        });
+        return;
+      }
+
+      const rebindResult = await rebindPlayerSocket(redisClient, normalizedRoomCode, {
+        userId,
+        newSocketId: socket.id,
+        nowMs: activeNowFn()
+      }, ROOM_SAFETY_TTL_SECONDS);
+
+      if (!rebindResult.ok) {
+        socket.emit('rejoinError', {
+          roomCode: normalizedRoomCode,
+          reason: rebindResult.reason,
+          message:
+            rebindResult.reason === 'NOT_A_MEMBER'
+              ? 'You are not a participant in this room.'
+              : rebindResult.reason === 'GRACE_PERIOD_EXPIRED'
+              ? 'Reconnect grace period expired.'
+              : rebindResult.reason === 'ROOM_CLOSED'
+              ? 'This room has already been closed or abandoned.'
+              : 'Room not found or expired.'
+        });
+        return;
+      }
+
+      const gameRoom = rebindResult.room;
+      const gameId = `game_${gameRoom.roomCode}`;
+      socket.join(gameId);
+
+      const you = gameRoom.players.find(p => p.userId === userId) || null;
+      const opponent = gameRoom.players.find(p => p.userId !== userId) || null;
+
+      socket.emit('roomSnapshot', {
+        roomCode: gameRoom.roomCode,
+        battleId: gameRoom.battleId || null,
+        betAmount: gameRoom.betAmount,
+        status: gameRoom.status,
+        version: gameRoom.version,
+        deductionsProcessed: Boolean(gameRoom.deductionsProcessed),
+        you: you ? {
+          userId: you.userId,
+          username: you.username,
+          ready: Boolean(you.ready),
+          isCreator: Boolean(you.isCreator),
+          connected: Boolean(you.connected)
+        } : null,
+        opponent: opponent ? {
+          userId: opponent.userId,
+          username: opponent.username,
+          ready: Boolean(opponent.ready),
+          isCreator: Boolean(opponent.isCreator),
+          connected: Boolean(opponent.connected),
+          disconnected: Boolean(opponent.disconnected),
+          reconnectDeadline: opponent.reconnectDeadline || null
+        } : null,
+        players: gameRoom.players.map(p => ({
+          userId: p.userId,
+          username: p.username,
+          ready: Boolean(p.ready),
+          isCreator: Boolean(p.isCreator),
+          connected: Boolean(p.connected),
+          disconnected: Boolean(p.disconnected),
+          reconnectDeadline: p.reconnectDeadline || null
+        }))
+      });
+
+      if (opponent && opponent.connected && opponent.socketId) {
+        io.to(opponent.socketId).emit('opponentReconnected', {
+          roomCode: gameRoom.roomCode,
+          userId,
+          username: rebindResult.player?.username,
+          version: gameRoom.version,
+          message: `${rebindResult.player?.username || 'Opponent'} reconnected.`
+        });
+      }
+    } catch (err) {
+      console.error('Error in rejoinRoom handler:', err);
+      socket.emit('rejoinError', {
+        reason: 'SERVER_ERROR',
+        message: 'Failed to rejoin room.'
+      });
+    }
+  });
+
+  // Handle player disconnection with 30-second Redis-backed grace period
   socket.on('disconnect', async () => {
     console.log(`User disconnected: ${socket.id}`);
-    
-    // Remove from open battles if creator disconnects
+
+    // Update open battles list
     const newOpenBattles = await getAllOpenBattles();
     io.emit('openBattlesUpdate', { openBattles: newOpenBattles });
-    
-    // Handle running battles if a player disconnects
-    const runningBattles = await getAllRunningBattles();
-    let updated = false;
-    for (const battle of runningBattles) {
-      if ((battle.creator && battle.creator.socketId === socket.id) || 
-          (battle.opponent && battle.opponent.socketId === socket.id)) {
-        console.log(`Updating running battle ${battle.id} because player disconnected`);
-        battle.status = 'abandoned';
-        await addRunningBattle(battle); // Update the battle in Redis
-        updated = true;
-      }
-    }
-    
-    if (updated) {
-      const updatedRunningBattles = await getAllRunningBattles();
-      io.emit('runningBattlesUpdate', { runningBattles: updatedRunningBattles });
-    }
-    
+
     // Remove from waiting queue if applicable
     if (waitingPlayers.has(socket.id)) {
       waitingPlayers.delete(socket.id);
     }
-    
-    // Handle disconnection from active game rooms
-    for (const [gameId, gameRoom] of gameRooms.entries()) {
-      const playerIndex = gameRoom.players.findIndex(p => p.socketId === socket.id);
-      
-      if (playerIndex !== -1) {
-        // Notify other players that someone left
-        io.to(gameId).emit('playerLeft', { 
-          message: `${gameRoom.players[playerIndex].username} has left the game.`
-        });
-        
-        // Update game status
-        gameRoom.status = 'abandoned';
-        
-        // Store updated game status in Supabase
-        updateGameInSupabase(gameRoom);
-        
-        // Remove the game room after a delay
-        setTimeout(() => {
-          gameRooms.delete(gameId);
-        }, 5000);
+
+    // Look up room via reverse index and start 30-second grace period (do NOT abandon immediately)
+    const roomCode = await getRoomCodeBySocket(redisClient, socket.id);
+    if (!roomCode) return;
+
+    const disconnectToken = uuidv4();
+    const discResult = await markPlayerDisconnected(redisClient, roomCode, {
+      socketId: socket.id,
+      disconnectToken,
+      gracePeriodMs: activeGracePeriodMs,
+      nowMs: activeNowFn()
+    }, ROOM_SAFETY_TTL_SECONDS);
+
+    if (!discResult.ok) {
+      return;
+    }
+
+    const gameRoom = discResult.room;
+    const disconnectedPlayer = discResult.player;
+    const gameId = `game_${gameRoom.roomCode}`;
+
+    const opponentNotice = {
+      roomCode: gameRoom.roomCode,
+      userId: disconnectedPlayer.userId,
+      username: disconnectedPlayer.username,
+      reconnectDeadline: disconnectedPlayer.reconnectDeadline,
+      gracePeriodMs: activeGracePeriodMs,
+      version: gameRoom.version,
+      message: `${disconnectedPlayer.username || 'Opponent'} disconnected. Waiting up to 30s to reconnect...`
+    };
+
+    io.to(gameId).emit('opponentDisconnected', opponentNotice);
+    for (const p of gameRoom.players || []) {
+      if (p.userId !== disconnectedPlayer.userId && p.connected && p.socketId) {
+        io.to(p.socketId).emit('opponentDisconnected', opponentNotice);
       }
     }
+
+    const timer = setTimeout(() => {
+      pendingGraceTimers.delete(timer);
+      handleGracePeriodExpiry(gameRoom.roomCode, socket.id, disconnectToken).catch((err) => {
+        console.error('Error in disconnect grace timer:', err);
+      });
+    }, activeGracePeriodMs);
+    timer.unref();
+    pendingGraceTimers.add(timer);
   });
 });
 
@@ -1406,8 +1540,81 @@ app.post('/api/verify-match', async (req, res) => {
   }
 });
 
-// Start the server
+// Start / stop helpers so tests can import server.cjs without auto-binding port 3001
 const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+
+async function startServer(portOrOptions = PORT) {
+  const opts = typeof portOrOptions === 'object' && portOrOptions !== null
+    ? portOrOptions
+    : { port: portOrOptions };
+  const port = opts.port !== undefined ? opts.port : PORT;
+  activeGracePeriodMs = opts.gracePeriodMs !== undefined ? opts.gracePeriodMs : GRACE_PERIOD_MS;
+  activeNowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => Date.now();
+  const sweepMs = opts.expirySweepIntervalMs !== undefined ? opts.expirySweepIntervalMs : 1000;
+
+  await ensureRedisConnected();
+  await processDueDisconnectExpiries();
+
+  if (expirySweepTimer) {
+    clearInterval(expirySweepTimer);
+  }
+  expirySweepTimer = setInterval(() => {
+    processDueDisconnectExpiries().catch((err) => {
+      console.error('Error in disconnect expiry sweep:', err);
+    });
+  }, sweepMs);
+  expirySweepTimer.unref();
+
+  if (!server.listening) {
+    await new Promise((resolve) => {
+      server.listen(port, () => {
+        const address = server.address();
+        const activePort = typeof address === 'object' && address ? address.port : port;
+        console.log(`Server running on port ${activePort}`);
+        resolve();
+      });
+    });
+  }
+  return server;
+}
+
+async function stopServer({ closeRedis = true } = {}) {
+  if (expirySweepTimer) {
+    clearInterval(expirySweepTimer);
+    expirySweepTimer = null;
+  }
+  for (const timer of pendingGraceTimers) {
+    clearTimeout(timer);
+  }
+  pendingGraceTimers.clear();
+
+  io.disconnectSockets(true);
+  if (server.listening) {
+    await new Promise((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+  if (closeRedis && redisClient.isOpen) {
+    await redisClient.quit();
+  }
+}
+
+if (require.main === module) {
+  startServer(PORT).catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  app,
+  server,
+  io,
+  redisClient,
+  supabase,
+  ensureRedisConnected,
+  processDueDisconnectExpiries,
+  handleGracePeriodExpiry,
+  startServer,
+  stopServer
+};
