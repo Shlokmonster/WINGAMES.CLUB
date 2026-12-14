@@ -115,7 +115,9 @@ const MAX_BATTLE_STAKE = 100000;
 const PRIZE_MULTIPLIER = 2;          // winner takes 2× the entry fee
 const ROOM_CODE_TIMEOUT_MS = 180 * 1000;   // creator must share the Ludo King code within 3 minutes
 const READY_TIMEOUT_MS = 15 * 60 * 1000;   // a matched battle that never starts is cleared after 15 minutes
-const RUNNING_BATTLE_TTL_MS = 10 * 60 * 1000; // "live battles" list shows games for 10 minutes
+// A game leaves "Live battles" when both players report the result or an admin settles it
+// (lib/results.cjs → removeRunningBattleForGame). If nobody reports, it drops off after an hour.
+const RUNNING_BATTLE_TTL_MS = 60 * 60 * 1000;
 const OPEN_BATTLE_OFFLINE_GRACE_MS = 30 * 1000; // open battle is removed once its creator is offline this long
 const ROOM_CODE_RE = /^[A-Z0-9]{4,12}$/;
 
@@ -297,11 +299,24 @@ async function sweepStaleMatchedBattles({ offlineGraceMs = OPEN_BATTLE_OFFLINE_G
       await closeMatchedBattle(battle, { reason: 'READY_TIMEOUT', message: 'Players did not get ready in time. Match cancelled — no money was deducted.' });
     }
   }
+  let runningChanged = false;
   for (const battle of await getAllRunningBattles()) {
     const startedAt = new Date(battle.startedAt || battle.matchedAt || 0).getTime();
-    if (now - startedAt > RUNNING_BATTLE_TTL_MS) await redisClient.hDel('runningBattles', battle.id);
+    if (now - startedAt > RUNNING_BATTLE_TTL_MS) runningChanged = (await redisClient.hDel('runningBattles', battle.id)) === 1 || runningChanged;
   }
+  if (runningChanged) await broadcastRunningBattles(); // open lobbies drop it right away
 }
+
+/** The game is over (both reported, or settled by an admin): take it off "Live battles". */
+async function removeRunningBattleForGame(gameId) {
+  if (!gameId || !redisClient.isOpen) return;
+  let removed = false;
+  for (const battle of await getAllRunningBattles()) {
+    if (battle.gameId === gameId) removed = (await redisClient.hDel('runningBattles', battle.id)) === 1 || removed;
+  }
+  if (removed) await broadcastRunningBattles();
+}
+require('./lib/results.cjs').setGameFinishedHook(removeRunningBattleForGame);
 
 // ---------------------------------------------------------------------------
 // Disconnect grace period expiry

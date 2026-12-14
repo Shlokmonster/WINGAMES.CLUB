@@ -302,3 +302,32 @@ test('an open battle whose creator left the site is removed after the grace peri
   await sweepStaleMatchedBattles({ offlineGraceMs: 0 }); // offline past the grace period: removed
   assert.equal(await redisClient.hGet('openBattles', battle.id), null);
 });
+
+test('a game leaves "Live battles" as soon as both players report the result (open lobbies are told)', async () => {
+  const [asha, ravi] = await Promise.all([connect('tok-asha'), connect('tok-ravi')]);
+  const { creatorView } = await createAndJoin(asha, ravi, 100);
+  await Promise.all([waitFor(ravi, 'roomCodeAvailable'), Promise.resolve().then(() => asha.emit('createRoomCode', { battleId: creatorView.id, roomCode: 'MF7007' }))]);
+  await Promise.all([
+    waitFor(asha, 'gameStart'), waitFor(ravi, 'gameStart'),
+    Promise.resolve().then(() => { asha.emit('playerReady', { roomCode: 'MF7007' }); ravi.emit('playerReady', { roomCode: 'MF7007' }); }),
+  ]);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(await redisClient.hGet('runningBattles', creatorView.id), 'live while being played');
+
+  const report = (token, body) => fetch(`${baseUrl}/api/match-results`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+  }).then((r) => r.status);
+
+  assert.equal(await report('tok-asha', { roomCode: 'MF7007', outcome: 'won', screenshotPath: 'mf-asha/win.png' }), 200);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(await redisClient.hGet('runningBattles', creatorView.id), 'still live after only one report');
+
+  const update = new Promise((resolve) => {
+    const onUpdate = (d) => { if (!d.runningBattles.some((b) => b.id === creatorView.id)) { asha.off('runningBattlesUpdate', onUpdate); resolve(d); } };
+    asha.on('runningBattlesUpdate', onUpdate);
+  });
+  assert.equal(await report('tok-ravi', { roomCode: 'MF7007', outcome: 'lost' }), 200);
+  await update;
+  assert.equal(await redisClient.hGet('runningBattles', creatorView.id), null, 'gone once both reported');
+  assert.equal(fake.db.games[0].status, 'active', 'still waiting for the admin; nobody paid');
+});
