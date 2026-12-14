@@ -1,13 +1,56 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { LuHistory, LuSwords, LuClock, LuX, LuCheck, LuImage } from 'react-icons/lu';
+
 import { supabase } from '../lib/supabase';
-import { FaCoins, FaGamepad, FaSpinner, FaCheck, FaClock, FaTimes } from 'react-icons/fa';
+import { useSession } from '../lib/useSession';
+import { Avatar, EmptyState, Lightbox, PageBar, PageLoader } from '../Components/ui';
+import TxRow from '../Components/wallet/TxRow';
+import { dayLabel, formatDateTime, rupees, rupeesCompact } from '../lib/format';
+import { RULES } from '../config/site';
+
+const TX_FILTERS = [
+  { key: 'all', label: 'All', test: () => true },
+  { key: 'deposit', label: 'Deposits', test: (t) => t.type === 'deposit' },
+  { key: 'withdrawal', label: 'Withdrawals', test: (t) => t.type === 'withdrawal' || t.type === 'withdrawal_reversal' },
+  { key: 'win', label: 'Winnings', test: (t) => t.type === 'win' },
+  { key: 'bonus', label: 'Bonuses', test: (t) => ['referral', 'referral_bonus', 'signup_bonus'].includes(t.type) },
+];
+
+// status -> how the match card shows it
+const MATCH_STATUS = {
+  verified: { result: 'WON', tone: 'ok' },
+  approved: { result: 'WON', tone: 'ok' },
+  lost: { result: 'LOST', tone: 'danger' },
+  pending: { badge: 'Under review', tone: 'warn', icon: LuClock },
+  rejected: { badge: 'Rejected', tone: 'danger', icon: LuX },
+  active: { badge: 'In progress', tone: 'accent', icon: LuClock },
+  completed: { badge: 'Completed', tone: 'mute', icon: LuCheck },
+  abandoned: { badge: 'Abandoned', tone: 'mute', icon: LuX },
+};
+
+function groupByDay(rows, dateKey) {
+  const groups = [];
+  rows.forEach((r) => {
+    const label = dayLabel(r[dateKey]);
+    const last = groups[groups.length - 1];
+    if (last && last.label === label) last.rows.push(r);
+    else groups.push({ label, rows: [r] });
+  });
+  return groups;
+}
 
 const History = () => {
+  const [params, setParams] = useSearchParams();
+  const activeTab = params.get('tab') === 'matches' ? 'matches' : 'transactions';
+  const setActiveTab = (t) => setParams(t === 'matches' ? { tab: 'matches' } : {}, { replace: true });
+  const { username } = useSession();
   const [transactions, setTransactions] = useState([]);
   const [matchHistory, setMatchHistory] = useState([]);
-  const [user, setUser] = useState(null);
+  const [, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('transactions'); // 'transactions' or 'matches'
+  const [txFilter, setTxFilter] = useState('all');
+  const [shot, setShot] = useState(null);
 
   useEffect(() => {
     const fetchUserAndHistory = async () => {
@@ -179,149 +222,105 @@ const History = () => {
     fetchUserAndHistory();
   }, []);
 
+  const txGroups = useMemo(() => {
+    const test = TX_FILTERS.find((f) => f.key === txFilter).test;
+    return groupByDay(transactions.filter(test), 'created_at');
+  }, [transactions, txFilter]);
+
+  const stats = useMemo(() => {
+    const decided = matchHistory.filter((m) => ['verified', 'approved', 'lost'].includes(m.status));
+    const won = decided.filter((m) => m.status !== 'lost');
+    const net = decided.reduce((sum, m) => {
+      const bet = Number(m.games?.bet_amount) || 0;
+      return sum + (m.status === 'lost' ? -bet : bet * (RULES.prizeMultiplier - 1));
+    }, 0);
+    return { played: matchHistory.length, winRate: decided.length ? Math.round((won.length / decided.length) * 100) : null, net };
+  }, [matchHistory]);
+
+  const opponentOf = (match) => {
+    const players = match.games?.game_data?.players;
+    if (!Array.isArray(players)) return null;
+    return players.map((p) => p.username).find((n) => n && n !== username) || null;
+  };
+
   return (
-    <div className="history-page">
-      <div className="history-tabs">
-        <button 
-          className={`tab-button ${activeTab === 'transactions' ? 'active' : ''}`}
-          onClick={() => setActiveTab('transactions')}
-        >
-          <FaCoins /> Transactions
-        </button>
-        <button 
-          className={`tab-button ${activeTab === 'matches' ? 'active' : ''}`}
-          onClick={() => setActiveTab('matches')}
-        >
-          <FaGamepad /> Match History
-        </button>
+    <>
+      <PageBar title="History" back={false} />
+      <div className="seg">
+        <button className={activeTab === 'transactions' ? 'on' : ''} onClick={() => setActiveTab('transactions')}>Transactions</button>
+        <button className={activeTab === 'matches' ? 'on' : ''} onClick={() => setActiveTab('matches')}>Matches</button>
       </div>
-      
-      {loading ? (
-        <div className="history-loading">
-          <FaSpinner className="spinner" /> Loading...
-        </div>
+
+      {loading ? <PageLoader /> : activeTab === 'transactions' ? (
+        <>
+          <div className="chips scroll mt12">
+            {TX_FILTERS.map((f) => (
+              <button key={f.key} className={`chip ${txFilter === f.key ? 'on' : ''}`} onClick={() => setTxFilter(f.key)}>{f.label}</button>
+            ))}
+          </div>
+          {txGroups.length === 0 ? (
+            <div className="mt16"><EmptyState icon={<LuHistory />} title="No transactions found">Deposits, battles and winnings will show up here.</EmptyState></div>
+          ) : txGroups.map((g) => (
+            <div key={g.label}>
+              <div className="day">{g.label}</div>
+              <div className="stack" style={{ gap: 8 }}>{g.rows.map((tx) => <TxRow key={tx.id} tx={tx} showBalance />)}</div>
+            </div>
+          ))}
+        </>
       ) : (
         <>
-          {/* Transactions Tab */}
-          {activeTab === 'transactions' && (
-            <div className="tab-content">
-              <h2 className="history-title">Transaction History</h2>
-              <ul className="history-list">
-                {transactions.length === 0 && <li className="history-empty">No transactions found.</li>}
-                {transactions.map(tx => (
-                  <li key={tx.id} className={`history-item ${tx.type}`}>
-                    <div className="history-row">
-                      <span className="history-type">{tx.type.charAt(0).toUpperCase() + tx.type.slice(1)}</span>
-                      <span className="history-amount">{
-                        tx.type === 'deposit' || tx.type === 'win' ? '+' : '-'
-                      }₹{tx.amount}</span>
+          <div className="stat-tiles mt12">
+            <div><b>{stats.played}</b><small>Played</small></div>
+            <div><b className="text-ok">{stats.winRate === null ? '—' : `${stats.winRate}%`}</b><small>Win rate</small></div>
+            <div><b className={stats.net < 0 ? 'text-danger' : 'accent'}>{stats.net < 0 ? '−' : '+'}{rupeesCompact(Math.abs(stats.net))}</b><small>Net</small></div>
+          </div>
+          {matchHistory.length === 0 ? (
+            <div className="mt16"><EmptyState icon={<LuSwords />} title="No matches yet">Your battles and results will show up here.</EmptyState></div>
+          ) : matchHistory.map((match) => {
+            const st = MATCH_STATUS[match.status] || MATCH_STATUS.completed;
+            const bet = Number(match.games?.bet_amount) || 0;
+            const opp = opponentOf(match);
+            const won = st.result === 'WON';
+            const lost = st.result === 'LOST';
+            const Icon = st.icon;
+            return (
+              <div className="match-card" key={match.id}>
+                <div className="between">
+                  <div className="row" style={{ minWidth: 0 }}>
+                    <Avatar name={opp || match.room_code} size="sm" />
+                    <div style={{ minWidth: 0 }}>
+                      <b style={{ fontSize: 14 }}>{opp ? `vs ${opp}` : `Room ${match.room_code}`}</b>
+                      <div className="xs muted">{formatDateTime(match.submitted_at)}</div>
                     </div>
-                    <div className="history-meta">
-                      <span>{new Date(tx.created_at).toLocaleString()}</span>
-                      <span>Bal: ₹{tx.balance_after || 'N/A'}</span>
-                    </div>
-                    {tx.description && <div className="history-desc">{tx.description}</div>}
-                    {tx.status && (
-                      <div className="history-status">
-                        Status: <span style={{
-                          color: tx.status === 'approved' ? '#4ecdc4' : tx.status === 'rejected' ? '#dc3545' : '#FFD700',
-                          fontWeight: 600
-                        }}>
-                          {tx.status.charAt(0).toUpperCase() + tx.status.slice(1)}
-                        </span>
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          
-          {/* Match History Tab */}
-          {activeTab === 'matches' && (
-            <div className="tab-content">
-              <h2 className="history-title">Match History</h2>
-              <ul className="match-history-list">
-                {matchHistory.length === 0 && <li className="history-empty">No match history found.</li>}
-                {matchHistory.map(match => (
-                  <li key={match.id} className="match-item">
-                    <div className="match-header">
-                      <div className="match-room">
-                        Room: <strong>{match.room_code}</strong>
-                      </div>
-                      <div className="match-status">
-                        {match.status === 'pending' && (
-                          <span className="status pending"><FaClock /> Pending</span>
-                        )}
-                        {match.status === 'verified' && (
-                          <span className="status verified"><FaCheck /> Won</span>
-                        )}
-                        {match.status === 'lost' && (
-                          <span className="status rejected" style={{ backgroundColor: 'rgba(220, 53, 69, 0.15)', color: '#dc3545', border: '1px solid rgba(220, 53, 69, 0.3)' }}><FaTimes /> Lost</span>
-                        )}
-                        {match.status === 'rejected' && (
-                          <span className="status rejected"><FaTimes /> Rejected</span>
-                        )}
-                        {match.status === 'active' && (
-                          <span className="status pending" style={{ backgroundColor: 'rgba(255, 215, 0, 0.15)', color: '#FFD700', border: '1px solid rgba(255, 215, 0, 0.3)' }}><FaClock /> Active</span>
-                        )}
-                        {match.status === 'abandoned' && (
-                          <span className="status rejected" style={{ backgroundColor: 'rgba(255, 255, 255, 0.1)', color: '#aaa', border: '1px solid rgba(255, 255, 255, 0.2)' }}><FaTimes /> Abandoned</span>
-                        )}
-                      </div>
-                    </div>
-                    
-                    <div className="match-details">
-                      <div className="match-date">
-                        Date: {new Date(match.submitted_at).toLocaleString()}
-                      </div>
-                      {/* Verified date will be shown once the column is added */}
-                      {match.games?.bet_amount && (
-                        <div className="match-bet">
-                          Bet Amount: ₹{match.games.bet_amount}
-                        </div>
-                      )}
-                      {match.status === 'verified' && (
-                        <div className="match-win" style={{ color: '#4ecdc4', fontWeight: 600 }}>
-                          Outcome: Won & Credited
-                        </div>
-                      )}
-                      {match.status === 'lost' && (
-                        <div className="match-win" style={{ color: '#dc3545', fontWeight: 600 }}>
-                          Outcome: Lost & Debited
-                        </div>
-                      )}
-                      {match.reviewer_notes && (
-                        <div className="match-notes">
-                          Notes: {match.reviewer_notes}
-                        </div>
-                      )}
-                      {match.games && (
-                        <div className="game-info">
-                          Game Status: {match.games.status}
-                          {match.games.game_data && match.games.game_data.players && (
-                            <div className="players-info">
-                              Players: {match.games.game_data.players.map(p => p.username).join(', ')}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    
-                    {match.screenshot_url && (
-                      <div className="match-screenshot">
-                        <img src={match.screenshot_url} alt="Match Screenshot" />
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+                  </div>
+                  {st.result
+                    ? <span className={`res text-${st.tone}`}>{st.result}</span>
+                    : <span className={`badge ${st.tone}`}>{Icon && <Icon />}{st.badge}</span>}
+                </div>
+                <div className="meta">
+                  <div><small>Room</small><b>{match.room_code}</b></div>
+                  <div><small>Entry</small><b>{bet ? rupees(bet) : '—'}</b></div>
+                  <div>
+                    <small>{won ? 'Credited' : lost ? 'Debited' : 'Prize'}</small>
+                    <b className={won ? 'text-ok' : lost ? 'text-danger' : ''}>
+                      {bet ? `${won ? '+' : lost ? '−' : ''}${rupees(won || !lost ? bet * RULES.prizeMultiplier : bet)}` : '—'}
+                    </b>
+                  </div>
+                </div>
+                {(match.reviewer_notes || match.screenshot_url) && (
+                  <div className="row mt12" style={{ justifyContent: 'space-between' }}>
+                    <span className="xs muted grow">{match.reviewer_notes ? `Note: ${match.reviewer_notes}` : ''}</span>
+                    {match.screenshot_url && <button className="btn ghost sm" onClick={() => setShot(match.screenshot_url)}><LuImage />Screenshot</button>}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </>
       )}
-    </div>
+      <Lightbox src={shot} onClose={() => setShot(null)} />
+    </>
   );
 };
 
-export default History; 
+export default History;

@@ -1,19 +1,49 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { FaDice, FaSpinner, FaInfoCircle, FaCoins, FaTrophy, FaMoneyBillWave, FaGamepad, FaChevronLeft, FaChevronRight, FaUser, FaQuestionCircle, FaDollarSign, FaInfo } from 'react-icons/fa';
-import { useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { io } from 'socket.io-client';
-import { supabase } from '../lib/supabase';
-import { ToastContainer, toast } from 'react-toastify';
-import 'react-toastify/dist/ReactToastify.css';
-import { BsInfoCircleFill } from 'react-icons/bs';
+import { toast } from 'react-toastify';
+import { LuSwords } from 'react-icons/lu';
 
-const MATCHMAKING_TIMEOUT = 120000; // 120 seconds
+import { supabase } from '../lib/supabase';
+import { useSession } from '../lib/useSession';
+import { EmptyState } from '../Components/ui';
+import CreateBattleCard from '../Components/play/CreateBattleCard';
+import { BattleRow, LiveRow } from '../Components/play/BattleRows';
+import JoinBattleSheet from '../Components/play/JoinBattleSheet';
+import QuickMatchSheet from '../Components/play/QuickMatchSheet';
+import MatchRoom from '../Components/play/MatchRoom';
+import { RULES } from '../config/site';
+
+const STAKE_FILTERS = [
+    { key: 'all', label: 'All', test: () => true },
+    { key: 'low', label: '₹50–100', test: (f) => f <= 100 },
+    { key: 'mid', label: '₹101–500', test: (f) => f > 100 && f <= 500 },
+    { key: 'high', label: '₹500+', test: (f) => f > 500 },
+];
+const LAST_STAKE_KEY = 'wg-last-stake';
 
 const PlayGames = () => {
     // User and wallet state
     const [user, setUser] = useState(null);
     const [username, setUsername] = useState('');
-    const [walletBalance, setWalletBalance] = useState(0);
+    const { balance: walletBalance, refreshWallet } = useSession();
+    const refreshWalletRef = useRef(refreshWallet);
+    refreshWalletRef.current = refreshWallet;
+    const [searchParams, setSearchParams] = useSearchParams();
+
+    // Connection status (shown as a badge instead of toasts)
+    const [connState, setConnState] = useState('connecting'); // connecting | connected | reconnecting | offline
+
+    // Quick match (centre Play tab) — uses the server's matchmaking queue
+    const [quickOpen, setQuickOpen] = useState(searchParams.get('quick') === '1');
+    const [quickStake, setQuickStake] = useState(() => Number(localStorage.getItem(LAST_STAKE_KEY)) || 100);
+    const [queueing, setQueueing] = useState(false);
+    const quickStakeRef = useRef(quickStake);
+    quickStakeRef.current = quickStake;
+
+    // Lobby UI
+    const [stakeFilter, setStakeFilter] = useState('all');
+    const [joinTarget, setJoinTarget] = useState(null);
     
     // Game room state
     const [gameRoom, setGameRoom] = useState(() => {
@@ -23,7 +53,6 @@ const PlayGames = () => {
     const [isReady, setIsReady] = useState(false);
     const [opponentReady, setOpponentReady] = useState(false);
     const [roomCode, setRoomCode] = useState('');
-    const [isCreator, setIsCreator] = useState(false);
     const [showRoomInput, setShowRoomInput] = useState(false);
     const [matchStatus, setMatchStatus] = useState('');
     const [isReconnecting, setIsReconnecting] = useState(false);
@@ -35,45 +64,6 @@ const PlayGames = () => {
     const [battleComment, setBattleComment] = useState('');
     const [openBattles, setOpenBattles] = useState([]);
     const [realBattles, setRealBattles] = useState([]);
-    // No runningBattles state needed for rendering
-    const openScrollRef = useRef(null);
-    const runningScrollRef = useRef(null);
-
-    const scrollList = (ref, direction) => {
-        if (ref.current) {
-            const scrollAmount = 300; // scroll step in pixels
-            ref.current.scrollBy({
-                left: direction === 'left' ? -scrollAmount : scrollAmount,
-                behavior: 'smooth'
-            });
-        }
-    };
-
-    const handleMouseDown = (e, ref) => {
-        if (!ref.current) return;
-        ref.current.isDown = true;
-        ref.current.startX = e.pageX - ref.current.offsetLeft;
-        ref.current.scrollLeftStart = ref.current.scrollLeft;
-    };
-
-    const handleMouseLeave = (ref) => {
-        if (!ref.current) return;
-        ref.current.isDown = false;
-    };
-
-    const handleMouseUp = (ref) => {
-        if (!ref.current) return;
-        ref.current.isDown = false;
-    };
-
-    const handleMouseMove = (e, ref) => {
-        if (!ref.current || !ref.current.isDown) return;
-        e.preventDefault();
-        const x = e.pageX - ref.current.offsetLeft;
-        const walk = (x - ref.current.startX) * 1.5;
-        ref.current.scrollLeft = ref.current.scrollLeftStart - walk;
-    };
-
     // Listen for real running battles
     // Handler for running battles update
     function handleRunningBattlesUpdate(data) {
@@ -84,10 +74,21 @@ const PlayGames = () => {
         }));
         setRealBattles(battlesWithTimestamp);
     }
-    // Top-level robust handler for match cancelled
+    // The server cancelled the match (opponent cancelled, timeout, or someone couldn't pay)
     const handleMatchCancelled = (data) => {
-        // Only notify the user, do not clear state or close modal
-        toast.info(data?.message || 'The match has been cancelled by your opponent.');
+        const active = gameRoomRef.current;
+        if (active?.battleId && data?.battleId && data.battleId !== active.battleId) return;
+        localStorage.removeItem('matchedGameRoom');
+        setGameRoom(null);
+        setShowRoomInput(false);
+        setRoomCode('');
+        setIsReady(false);
+        setOpponentReady(false);
+        setOpponentDisconnectedInfo(null);
+        // Clear the earlier match toasts so this outcome shows immediately (the container shows only 3).
+        toast.dismiss();
+        if (data?.reason === 'PAYMENT_FAILED') toast.error(data.message);
+        else toast.info(data?.message || 'The match was cancelled.');
     };
 
 
@@ -105,38 +106,36 @@ const PlayGames = () => {
 
 
 
-    // Start/cancel timer when modal opens/closes or code is shared
+    // Room-code countdown (3 min). The server also cancels on its own if the code never arrives.
+    const hasRoom = Boolean(gameRoom);
+    const codeShared = Boolean(gameRoom?.codeShared);
+    const cancelMatchRef = useRef(null);
     useEffect(() => {
-        // Only run timer if modal is open, gameRoom exists, and code is NOT shared
-        if (showRoomInput && gameRoom && !gameRoom.codeShared) {
-            setRoomCodeTimer(180);
-            if (timerRef.current) clearInterval(timerRef.current);
-            timerRef.current = setInterval(() => {
-                setRoomCodeTimer(prev => {
-                    if (prev <= 1) {
-                        clearInterval(timerRef.current);
-                        // Auto-cancel match if code still not shared
-                        handleCancelMatch({ message: 'Room code was not shared in time. Match cancelled automatically.' });
-                        return 0;
-                    }
-                    return prev - 1;
-                });
-            }, 1000);
-        } else {
-            // Clear timer if modal closes or code is shared
-            if (timerRef.current) {
-                clearInterval(timerRef.current);
-                timerRef.current = null;
-            }
-            setRoomCodeTimer(180);
+        if (timerRef.current) {
+            clearInterval(timerRef.current);
+            timerRef.current = null;
         }
+        setRoomCodeTimer(180);
+        if (!(showRoomInput && hasRoom && !codeShared)) return undefined;
+
+        timerRef.current = setInterval(() => {
+            setRoomCodeTimer(prev => {
+                if (prev <= 1) {
+                    clearInterval(timerRef.current);
+                    timerRef.current = null;
+                    cancelMatchRef.current?.();
+                    return 0;
+                }
+                return prev - 1;
+            });
+        }, 1000);
         return () => {
             if (timerRef.current) {
                 clearInterval(timerRef.current);
                 timerRef.current = null;
             }
         };
-    }, [showRoomInput, gameRoom?.codeShared]);
+    }, [showRoomInput, hasRoom, codeShared]);
 
     // Remove real battles after 10 minutes
     useEffect(() => {
@@ -151,8 +150,6 @@ const PlayGames = () => {
     const [isJoiningBattle, setIsJoiningBattle] = useState(false);
     const [joiningBattleId, setJoiningBattleId] = useState(null);
     
-    // Utility state
-    const [error, setError] = useState('');
     const socketRef = useRef(null);
     const navigate = useNavigate();
 
@@ -223,7 +220,10 @@ const PlayGames = () => {
             socketRef.current.on('connect', () => {
                 refreshAttempted = false;
                 console.log('Socket connected successfully! ID:', socketRef.current.id);
-                toast.success('Connected to matchmaking server!');
+                setConnState('connected');
+                // Load the lobby lists on every (re)connect; afterwards the server pushes updates.
+                socketRef.current.emit('getOpenBattles');
+                socketRef.current.emit('getRunningBattles');
 
                 // If user has an active roomCode, automatically request authoritative snapshot
                 if (gameRoomRef.current?.roomCode) {
@@ -235,6 +235,8 @@ const PlayGames = () => {
             });
 
             socketRef.current.on('disconnect', () => {
+                setConnState('reconnecting');
+                setQueueing(false); // the server drops queued players on disconnect
                 if (gameRoomRef.current?.roomCode) {
                     setIsReconnecting(true);
                 }
@@ -242,6 +244,7 @@ const PlayGames = () => {
 
             socketRef.current.on('connect_error', async (err) => {
                 console.error('Socket connection error:', err);
+                setConnState('offline');
                 const isAuthError = err?.message?.toLowerCase().includes('authentication');
 
                 if (isAuthError && !refreshAttempted) {
@@ -275,26 +278,16 @@ const PlayGames = () => {
         // Original matchmaking event listeners
         socketRef.current.on('waitingForMatch', (data) => {
             setMatchStatus(data.message);
-            toast.info(data.message);
+            setQueueing(true);
         });
-        
-        socketRef.current.on('matchFound', (data) => {
-            setIsMatchmaking(false);
-            setIsCreator(data.isCreator);
-            
-            if (data.isCreator) {
-                setMatchStatus(`Match found! You will create the room code.`);
-                toast.success('Match found! You will create the room code.');
-                setShowRoomInput(true);
-            } else {
-                setMatchStatus(`Match found! Waiting for opponent to create room code...`);
-                toast.info('Match found! Waiting for opponent to create room code...');
-            }
-            
-            setGameRoom({
-                opponent: data.opponent,
-                betAmount: data.betAmount || selectedAmount
-            });
+
+        socketRef.current.on('matchmakingLeft', () => {
+            setQueueing(false);
+        });
+
+        socketRef.current.on('matchmakingError', (data) => {
+            setQueueing(false);
+            toast.error(data?.message || 'Could not start quick match.');
         });
         
         socketRef.current.on('roomCreated', (data) => {
@@ -307,40 +300,12 @@ const PlayGames = () => {
             }));
         });
         
-        socketRef.current.on('opponentJoined', (data) => {
-            setMatchStatus(`Opponent ${data.opponent.username} has joined the room!`);
-            toast.success(`Opponent ${data.opponent.username} has joined the room!`);
-            setGameRoom(prev => {
-                const updated = {
-                    ...prev,
-                    roomCode: data.roomCode,
-                    opponent: data.opponent,
-                    players: [
-                        { userId: userRef.current?.id, username: usernameRef.current },
-                        { userId: data.opponent.userId, username: data.opponent.username }
-                    ],
-                    betAmount: prev?.betAmount
-                };
-                localStorage.setItem('matchedGameRoom', JSON.stringify(updated));
-                return updated;
-            });
-        });
-        
         // New battle system event listeners
         socketRef.current.on('openBattlesUpdate', (data) => {
             setOpenBattles(data.openBattles || []);
         });
         
-        socketRef.current.on('runningBattlesUpdate', (data) => {
-            const now = Date.now();
-            const battlesWithTimestamp = (data.runningBattles || []).map(battle => ({
-                ...battle,
-                receivedAt: now
-            }));
-            setRealBattles(battlesWithTimestamp);
-        });
-        
-        socketRef.current.on('battleCreated', (data) => {
+        socketRef.current.on('battleCreated', () => {
             toast.success('Battle created successfully!');
             setIsCreatingBattle(false);
             setBattleAmount('');
@@ -348,9 +313,12 @@ const PlayGames = () => {
         });
         
         socketRef.current.on('battleMatched', (data) => {
-            toast.success('Joined battle successfully!');
+            toast.success('Match found!');
             setIsJoiningBattle(false);
             setJoiningBattleId(null);
+            setQueueing(false);
+            setQuickOpen(false);
+            setJoinTarget(null);
             
             // Set game room with battle data to start room code exchange process
             const battle = data.battle;
@@ -394,7 +362,6 @@ const PlayGames = () => {
             setGameRoom(gameRoomObj);
             localStorage.setItem('matchedGameRoom', JSON.stringify(gameRoomObj));
             
-            setIsCreator(isPlayerCreator);
             setShowRoomInput(true);
             setMatchStatus('You have been matched!'); // Show status immediately
             
@@ -405,7 +372,7 @@ const PlayGames = () => {
             }
         });
         
-        socketRef.current.on('battleDeleted', (data) => {
+        socketRef.current.on('battleDeleted', () => {
             toast.info('Battle deleted');
         });
         
@@ -414,48 +381,6 @@ const PlayGames = () => {
             setIsCreatingBattle(false);
             setIsJoiningBattle(false);
             setJoiningBattleId(null);
-        });
-        
-        socketRef.current.on('gameCreated', (data) => {
-            setRoomCode(data.roomCode);
-            setGameRoom(prev => {
-                const updated = {
-                    ...prev,
-                    roomCode: data.roomCode,
-                    betAmount: data.betAmount,
-                    opponent: data.opponent
-                };
-                localStorage.setItem('matchedGameRoom', JSON.stringify(updated));
-                return updated;
-            });
-            toast.success('Game created! Get ready to play.');
-        });
-        
-        socketRef.current.on('roomJoined', (data) => {
-            setMatchStatus(`You have joined the room!`);
-            toast.success('You have joined the room!');
-            setGameRoom(prev => {
-                const updated = {
-                    ...prev,
-                    roomCode: data.roomCode,
-                    opponent: data.opponent,
-                    players: [
-                        { userId: user?.id, username: username },
-                        { userId: data.opponent.userId, username: data.opponent.username }
-                    ],
-                    betAmount: prev.betAmount
-                };
-                localStorage.setItem('matchedGameRoom', JSON.stringify(updated));
-                return updated;
-            });
-        });
-        
-        // Handle wallet error messages
-        socketRef.current.on('walletError', (data) => {
-            console.log('Received wallet error:', data);
-            toast.error(data.message);
-            // Reset ready status if there was a wallet error
-            setIsReady(false);
         });
         
         // Handle the new direct ready status updates (using refs to avoid stale closures)
@@ -491,8 +416,9 @@ const PlayGames = () => {
                 console.log('Setting opponentReady to:', opponentInfo.isReady);
                 setOpponentReady(opponentInfo.isReady);
                 
-                // Show toast notification if opponent is ready
-                if (opponentInfo.isReady) {
+                // Tell this player when their opponent has just pressed Ready (not on our own press).
+                const opponentJustReadied = data.currentPlayer.userId !== activeUser.id;
+                if (opponentJustReadied && opponentInfo.isReady && !data.allPlayersReady) {
                     toast.info(`${opponentInfo.username} is ready!`, {
                         position: 'top-center',
                         autoClose: 3000
@@ -516,125 +442,8 @@ const PlayGames = () => {
                     return updated;
                 });
                 
-                // If all players are ready, show a more prominent notification
-                if (data.allPlayersReady) {
-                    console.log('All players are ready!');
-                    toast.success('Both players are ready! Preparing to start the game...', {
-                        position: 'top-center',
-                        autoClose: 3000
-                    });
-                }
             }
         });
-        
-        socketRef.current.on('playerReadyUpdate', (data) => {
-            console.log('Received playerReadyUpdate:', data);
-            console.log('Current user:', userRef.current?.id);
-            console.log('Current gameRoom:', gameRoomRef.current);
-            console.log('Ready status from server:', data.readyStatus);
-            console.log('Detailed player info:', data.players);
-            
-            // Only process if this update is for our current room
-            if (gameRoomRef.current && data.roomCode === gameRoomRef.current.roomCode) {
-                console.log('This update is for our current room');
-                
-                // Update ready status based on the server response
-                if (data.readyStatus && userRef.current) {
-                    console.log('Processing ready status update with data:', data.readyStatus);
-                    console.log('Current user ID:', userRef.current.id);
-                    console.log('All user IDs in ready status:', Object.keys(data.readyStatus));
-                    
-                    // Check if current user is ready
-                    const isPlayerReady = data.readyStatus[userRef.current.id] || false;
-                    setIsReady(isPlayerReady);
-                    console.log('Setting isReady to:', isPlayerReady);
-                    
-                    // Find opponent's ready status from the detailed player info
-                    if (data.players && data.players.length === 2) {
-                        const currentPlayerInfo = data.players.find(p => p.userId === userRef.current.id);
-                        const opponentInfo = data.players.find(p => p.userId !== userRef.current.id);
-                        
-                        if (opponentInfo) {
-                            console.log('Found opponent in detailed player info:', opponentInfo);
-                            setOpponentReady(opponentInfo.isReady);
-                            
-                            // Update opponent info in game room
-                            setGameRoom(prevGameRoom => {
-                                const updated = {
-                                    ...prevGameRoom,
-                                    opponent: {
-                                        ...prevGameRoom.opponent,
-                                        userId: opponentInfo.userId,
-                                        username: opponentInfo.username,
-                                        isReady: opponentInfo.isReady
-                                    },
-                                    lastReadyUpdate: new Date().getTime() // Add a timestamp to force re-render
-                                };
-                                localStorage.setItem('matchedGameRoom', JSON.stringify(updated));
-                                return updated;
-                            });
-                        }
-                    } else {
-                        // Fallback to the old method if detailed player info is not available
-                        const opponentId = gameRoomRef.current?.opponent?.userId;
-                        console.log('Looking for opponent with ID:', opponentId);
-                        
-                        if (opponentId && data.readyStatus.hasOwnProperty(opponentId)) {
-                            const isOpponentReady = data.readyStatus[opponentId] || false;
-                            console.log('Setting opponentReady to:', isOpponentReady, 'for opponent ID:', opponentId);
-                            setOpponentReady(isOpponentReady);
-                        } else {
-                            console.log('Cannot find opponent ID in readyStatus, trying fallback method');
-                            
-                            // Fallback: find any other user ID that's not the current user
-                            const otherUserId = Object.keys(data.readyStatus).find(id => id !== userRef.current.id);
-                            if (otherUserId) {
-                                const isOtherUserReady = data.readyStatus[otherUserId] || false;
-                                console.log('Fallback: Setting opponentReady to:', isOtherUserReady, 'for other user ID:', otherUserId);
-                                setOpponentReady(isOtherUserReady);
-                            } else {
-                                console.error('Could not find any opponent ID in ready status data');
-                            }
-                        }
-                    }
-                }
-                
-                // Check if both players are ready
-                const allPlayersReady = data.readyPlayers === data.totalPlayers;
-                if (allPlayersReady) {
-                    console.log('ALL PLAYERS READY - INITIATING REDIRECT SEQUENCE');
-                    setMatchStatus('Both players ready! Redirecting to match verification...');
-                    toast.success('Both players ready! Please verify your match result.');
-                    
-                    // Store game info and redirect to match verification
-                    // This ensures BOTH players get redirected, not just the one who receives gameStart
-                    const gameInfo = {
-                        roomCode: gameRoomRef.current.roomCode,
-                        betAmount: gameRoomRef.current.betAmount,
-                        opponent: gameRoomRef.current.opponent?.username,
-                        timestamp: new Date().toISOString()
-                    };
-                    
-                    console.log('Storing game info and redirecting:', gameInfo);
-                    localStorage.setItem('lastGameInfo', JSON.stringify(gameInfo));
-                    
-                    // Navigate to match verification page after a short delay (guarded against duplicates)
-                    setTimeout(() => {
-                        if (hasNavigatedRef.current) return;
-                        hasNavigatedRef.current = true;
-                        console.log('Executing navigation to match verification...');
-                        navigate('/match-verification');
-                    }, 2000);
-                } else {
-                    setMatchStatus(`${data.readyPlayers} of ${data.totalPlayers} players ready`);
-                    toast.info(`${data.readyPlayers} of ${data.totalPlayers} players ready`);
-                }
-            } else {
-                console.log('Ignoring update for different room');
-            }
-        });
-        
-
         
         socketRef.current.on('gameStart', (data) => {
             console.log('Game starting with data:', data);
@@ -646,7 +455,10 @@ const PlayGames = () => {
             setOpponentReady(true);
             
             setMatchStatus('Both players ready! Redirecting to match verification...');
+            toast.dismiss();
             toast.success('Both players ready! Please verify your match result.');
+            // Entry fees were just taken; update the balance shown in the header.
+            refreshWalletRef.current?.();
             
             // Ensure bet amount is a number
             let betAmount = parseInt(data.betAmount);
@@ -676,26 +488,14 @@ const PlayGames = () => {
                 if (hasNavigatedRef.current) return;
                 hasNavigatedRef.current = true;
                 console.log('Executing navigation to match verification...');
+                // The room is done with; don't reopen it next time the lobby loads.
+                localStorage.removeItem('matchedGameRoom');
                 navigate('/match-verification');
             }, 2000);
         });
         
-        socketRef.current.on('playerLeft', (data) => {
-            setMatchStatus(data.message);
-            toast.error(data.message);
-            setTimeout(() => {
-                setGameRoom(null);
-                setIsReady(false);
-                setOpponentReady(false);
-                setShowRoomInput(false);
-                setRoomCode('');
-            }, 3000);
-        });
-        
         socketRef.current.on('roomError', (data) => {
-            setError(data.message);
             toast.error(data.message);
-            setTimeout(() => setError(''), 5000);
         });
         
         socketRef.current.on('roomSnapshot', (snapshot) => {
@@ -722,7 +522,6 @@ const PlayGames = () => {
             setGameRoom(restoredRoom);
             localStorage.setItem('matchedGameRoom', JSON.stringify(restoredRoom));
             setRoomCode(snapshot.roomCode);
-            setIsCreator(Boolean(snapshot.you?.isCreator));
             setIsReady(Boolean(snapshot.you?.ready));
             setOpponentReady(Boolean(snapshot.opponent?.ready));
             setShowRoomInput(true);
@@ -834,28 +633,6 @@ const PlayGames = () => {
         };
     }, [navigate]);
 
-    // No longer needed since we're removing the matchmaking system
-
-    useEffect(() => {
-        // Fetch wallet balance
-        const fetchWallet = async () => {
-            if (!user) return;
-            const { data, error } = await supabase
-                .from('wallets')
-                .select('balance')
-                .eq('user_id', user.id)
-                .single();
-            if (data) setWalletBalance(data.balance);
-        };
-        fetchWallet();
-        
-        // Initial fetch of battles when user is loaded
-        if (socketRef.current && user) {
-            socketRef.current.emit('getOpenBattles');
-            socketRef.current.emit('getRunningBattles');
-        }
-    }, [user]);
-
     // Battle system functions
     const handleCreateBattle = () => {
         if (!user) {
@@ -863,21 +640,20 @@ const PlayGames = () => {
             return;
         }
         
-        if (!battleAmount || isNaN(battleAmount) || parseInt(battleAmount) < 50) {
-            toast.error('Minimum amount to create a room is ₹50');
+        if (!battleAmount || isNaN(battleAmount) || parseInt(battleAmount) < RULES.minBattle) {
+            toast.error(`Minimum amount to create a battle is ₹${RULES.minBattle}`);
             return;
         }
         
         const entryFee = parseInt(battleAmount);
         
-        if (entryFee > walletBalance) {
+        if (entryFee > (walletBalance || 0)) {
             toast.error('Insufficient wallet balance');
             return;
         }
         
         setIsCreatingBattle(true);
         socketRef.current.emit('createBattle', {
-            userId: user.id,
             username,
             entryFee,
             comment: battleComment
@@ -892,11 +668,7 @@ const PlayGames = () => {
         
         setIsJoiningBattle(true);
         setJoiningBattleId(battleId);
-        socketRef.current.emit('joinBattle', {
-            battleId,
-            userId: user.id,
-            username
-        });
+        socketRef.current.emit('joinBattle', { battleId, username });
     };
     
     const handleDeleteBattle = (battleId) => {
@@ -905,10 +677,7 @@ const PlayGames = () => {
             return;
         }
         
-        socketRef.current.emit('deleteBattle', {
-            battleId,
-            userId: user.id
-        });
+        socketRef.current.emit('deleteBattle', { battleId });
     };
 
     const handleReady = () => {
@@ -916,446 +685,197 @@ const PlayGames = () => {
         
         console.log('Sending playerReady event with roomCode:', gameRoom.roomCode);
         setIsReady(true);
-        socketRef.current.emit('playerReady', { 
-            roomCode: gameRoom.roomCode,
-            userId: user?.id,
-            username: username
-        });
+        socketRef.current.emit('playerReady', { roomCode: gameRoom.roomCode });
     };
 
     // Cancel match handler
     const handleCancelMatch = () => {
         if (!gameRoom) return;
         // Emit cancelMatch event with battleId or roomCode, depending on what is available
-        socketRef.current.emit('cancelMatch', {
-            battleId: gameRoom.battleId,
-            roomCode: gameRoom.roomCode,
-            userId: user?.id,
-            username: username
-        });
+        socketRef.current.emit('cancelMatch', { battleId: gameRoom.battleId });
         // Local UI update: close modal and reset state
+        localStorage.removeItem('matchedGameRoom');
         setShowRoomInput(false);
         setGameRoom(null);
         setRoomCode('');
         setMatchStatus('Match cancelled.');
-        toast.info('Match cancelled.');
+        // The server's matchCancelled event shows the message to both players.
     };
     
+    cancelMatchRef.current = handleCancelMatch;
+
     const createRoomCode = () => {
         if (!gameRoom || !user || !roomCode) return;
-        const finalUsername = username || 'User';
-        console.log('EMIT createRoomCode:', {
-            userId: user.id,
-            username: finalUsername,
-            roomCode: roomCode.trim().toUpperCase(),
-            opponentId: gameRoom.opponent.userId,
-            opponentSocketId: gameRoom.opponent.socketId,
-            betAmount: gameRoom.betAmount
-        });
-        socketRef.current.emit('createRoomCode', {
-            userId: user.id,
-            username: finalUsername,
-            roomCode: roomCode.trim().toUpperCase(),
-            opponentId: gameRoom.opponent.userId,
-            opponentSocketId: gameRoom.opponent.socketId,
-            betAmount: gameRoom.betAmount
-        });
-        
-        // Update local game room state and persist to localStorage for reload recovery
         const normalizedCode = roomCode.trim().toUpperCase();
+        // The server reads the stake and both players from the stored battle.
+        socketRef.current.emit('createRoomCode', { battleId: gameRoom.battleId, roomCode: normalizedCode });
         setGameRoom(prev => {
             if (!prev) return null;
-            const updated = {
-                ...prev,
-                roomCode: normalizedCode,
-                codeShared: true
-            };
+            const updated = { ...prev, roomCode: normalizedCode, codeShared: true };
             localStorage.setItem('matchedGameRoom', JSON.stringify(updated));
             return updated;
         });
     };
-    
-    const joinWithRoomCode = () => {
-        if (!gameRoom || !user || !username || !roomCode) return;
-        
-        socketRef.current.emit('joinWithRoomCode', {
-            userId: user.id,
-            username,
-            roomCode: roomCode.toUpperCase()
-        });
+
+    // ---------------- Quick match ----------------
+    const closeQuick = () => {
+        setQuickOpen(false);
+        if (searchParams.get('quick')) {
+            searchParams.delete('quick');
+            setSearchParams(searchParams, { replace: true });
+        }
+    };
+
+    // The Play tab navigates here with ?quick=1 — reopen the sheet even when already on the lobby.
+    useEffect(() => {
+        if (searchParams.get('quick') === '1') setQuickOpen(true);
+    }, [searchParams]);
+
+    const handleQuickMatch = () => {
+        const stake = Number(quickStake);
+        if (!Number.isInteger(stake) || stake < RULES.minBattle) {
+            toast.error(`Minimum stake is ₹${RULES.minBattle}`);
+            return;
+        }
+        if (stake > (walletBalance || 0)) {
+            toast.error('Insufficient wallet balance. Add money to play.');
+            return;
+        }
+        if (!socketRef.current?.connected) {
+            toast.error('Not connected to the game server yet. Try again in a moment.');
+            return;
+        }
+        localStorage.setItem(LAST_STAKE_KEY, String(stake));
+        setQueueing(true);
+        socketRef.current.emit('joinMatchmaking', { username, betAmount: stake });
+    };
+
+    const handleLeaveQueue = () => {
+        socketRef.current?.emit('leaveMatchmaking');
+        setQueueing(false);
+    };
+
+    // ---------------- Derived lobby data ----------------
+    const myBattle = openBattles.find((b) => b.creator?.userId === user?.id);
+    const filterFn = STAKE_FILTERS.find((f) => f.key === stakeFilter).test;
+    const visibleBattles = openBattles
+        .filter((b) => b.creator?.userId !== user?.id)
+        .filter((b) => filterFn(Number(b.entryFee)));
+
+    const liveBattles = useMemo(() => realBattles.filter((battle) =>
+        battle.creator?.username &&
+        battle.opponent?.username &&
+        battle.creator.username !== 'Unknown' &&
+        battle.opponent.username !== 'Unknown' &&
+        battle.entryFee > 0 &&
+        battle.prize > 0
+    ), [realBattles]);
+
+    const roomVisible = Boolean(gameRoom && (showRoomInput || (gameRoom.roomCode && (isReady || opponentReady))));
+
+    const confirmJoin = () => {
+        if (!joinTarget) return;
+        handleJoinBattle(joinTarget.id);
     };
 
     return (
-        <div className="play-games-container">
-            <ToastContainer position="top-center" autoClose={4000} hideProgressBar={false} newestOnTop closeOnClick rtl={false} pauseOnFocusLoss draggable pauseOnHover />
-            
-            {/* Top Lobby Banner */}
-            <div className="lobby-banner">
-                <span className="banner-subtitle">ELITE PLAYER</span>
-                <h1 className="banner-title">LOBBY</h1>
-                <div className="banner-underline"></div>
-            </div>
+        <>
+            <CreateBattleCard
+                amount={battleAmount}
+                onAmount={setBattleAmount}
+                comment={battleComment}
+                onComment={setBattleComment}
+                balance={walletBalance}
+                connState={connState}
+                creating={isCreatingBattle}
+                hasOpenBattle={Boolean(myBattle)}
+                onCreate={handleCreateBattle}
+            />
 
-            {/* Create Battle Section */}
-            <div className="create-battle-section">
-                <h2 className="section-title">CREATE A BATTLE!</h2>
-                <div className="battle-form">
-                    <div className="battle-input-wrapper">
-                        <span className="battle-input-icon circle-icon"><FaDollarSign /></span>
-                        <input
-                            type="number"
-                            className="battle-input"
-                            placeholder="Amount"
-                            value={battleAmount}
-                            onChange={(e) => setBattleAmount(e.target.value)}
-                            disabled={isCreatingBattle}
-                        />
-                    </div>
-                    <div className="battle-input-wrapper">
-                        <span className="battle-input-icon circle-icon"><FaInfo /></span>
-                        <input
-                            type="text"
-                            className="battle-input"
-                            placeholder="Enter your comment"
-                            value={battleComment}
-                            onChange={(e) => setBattleComment(e.target.value)}
-                            disabled={isCreatingBattle}
-                        />
-                    </div>
-                    <button
-                        className="set-battle-btn"
-                        onClick={handleCreateBattle}
-                        disabled={isCreatingBattle || !battleAmount || !user}
-                    >
-                        {isCreatingBattle ? <FaSpinner className="spinner-icon" /> : 'SET'}
-                    </button>
-                </div>
+            <div className="sec">
+                <h2>Open battles <span className="count">{openBattles.length}</span></h2>
             </div>
-            
-            {/* Open Battles Section */}
-            <div className="battles-section">
-                <div className="section-header">
-                    <h2 className="section-title"><FaDice className="header-title-icon" /> Open Battles</h2>
-                </div>
-                
-                {/* List of Open Battles (Horizontal Scrollable or Centered Empty State) */}
-                <div className="battles-scroll-wrapper">
-                    {openBattles.length === 0 ? (
-                        <div className="no-battles">
-                            <FaInfoCircle />
-                            <p>No open battles available</p>
-                            <span>Create a battle to get started!</span>
-                        </div>
-                    ) : (
-                        <>
-                            <button className="scroll-arrow prev" onClick={() => scrollList(openScrollRef, 'left')}>
-                                <FaChevronLeft />
-                            </button>
-                            <div 
-                                className="battles-list scrollable" 
-                                ref={openScrollRef}
-                                onMouseDown={(e) => handleMouseDown(e, openScrollRef)}
-                                onMouseLeave={() => handleMouseLeave(openScrollRef)}
-                                onMouseUp={() => handleMouseUp(openScrollRef)}
-                                onMouseMove={(e) => handleMouseMove(e, openScrollRef)}
-                            >
-                                {openBattles.map((battle) => (
-                                    <div key={battle.id} className="battle-card">
-                                        <div className="battle-header">
-                                            <div className="player-column">
-                                                <div className="avatar-circle"><FaUser /></div>
-                                                <span className="player-name">{battle.creator?.username || 'Unknown'}</span>
-                                            </div>
-                                            <span className="vs-badge">vs</span>
-                                            <div className="player-column">
-                                                <span className="player-name">{battle.opponent?.username || 'Waiting...'}</span>
-                                                <div className="avatar-circle">
-                                                    {battle.opponent?.username ? <FaUser /> : <FaQuestionCircle />}
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <div className="battle-details">
-                                            <div className="battle-fee">
-                                                <span className="fee-label">Entry Fee</span>
-                                                <span className="fee-amount">₹{battle.entryFee}</span>
-                                            </div>
-                                            <div className="battle-prize">
-                                                <span className="prize-label">Prize</span>
-                                                <span className="prize-amount">₹{battle.prize}</span>
-                                            </div>
-                                        </div>
-                                        <div className="battle-actions">
-                                            {battle.creator.userId === user?.id ? (
-                                                <button
-                                                    className="delete-battle-btn"
-                                                    onClick={() => handleDeleteBattle(battle.id)}
-                                                >
-                                                    DELETE BATTLE
-                                                </button>
-                                            ) : (
-                                                <button
-                                                    className="join-battle-btn"
-                                                    onClick={() => handleJoinBattle(battle.id)}
-                                                    disabled={isJoiningBattle}
-                                                >
-                                                    {isJoiningBattle && joiningBattleId === battle.id ? (
-                                                        <FaSpinner className="spinner" />
-                                                    ) : (
-                                                        'JOIN BATTLE'
-                                                    )}
-                                                </button>
-                                            )}
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                            <button className="scroll-arrow next" onClick={() => scrollList(openScrollRef, 'right')}>
-                                <FaChevronRight />
-                            </button>
-                        </>
-                    )}
-                </div>
-            </div>
-            
-            {/* Running Battles Section */}
-            <div className="battles-section running-battles">
-                <h3 className="section-title"><FaGamepad className="header-title-icon" /> Running Battles</h3>
-                
-                {/* List of Running Battles (Horizontal Scrollable or Centered Empty State) */}
-                <div className="battles-scroll-wrapper">
-                    {realBattles.length === 0 ? (
-                        <div className="no-battles">
-                            <FaInfoCircle />
-                            <p>No running battles</p>
-                            <span>Join or create a battle to get started!</span>
-                        </div>
-                    ) : (
-                        <>
-                            <button className="scroll-arrow prev" onClick={() => scrollList(runningScrollRef, 'left')}>
-                                <FaChevronLeft />
-                            </button>
-                            <div 
-                                className="battles-list scrollable" 
-                                ref={runningScrollRef}
-                                onMouseDown={(e) => handleMouseDown(e, runningScrollRef)}
-                                onMouseLeave={() => handleMouseLeave(runningScrollRef)}
-                                onMouseUp={() => handleMouseUp(runningScrollRef)}
-                                onMouseMove={(e) => handleMouseMove(e, runningScrollRef)}
-                            >
-                                {realBattles
-                                    .filter(battle => 
-                                        battle.creator?.username && 
-                                        battle.opponent?.username && 
-                                        battle.creator.username !== 'Unknown' &&
-                                        battle.opponent.username !== 'Unknown' &&
-                                        battle.entryFee && battle.entryFee > 0 &&
-                                        battle.prize && battle.prize > 0
-                                    )
-                                    .map((battle) => (
-                                    <div key={battle.id} className="battle-card running">
-                                        <div className="battle-badge-container">
-                                            <span className="status-badge active">In Progress</span>
-                                        </div>
-                                        <div className="battle-details running-grid">
-                                            <div className="avatar-column">
-                                                <div className="gaming-avatar-wrapper">
-                                                    <FaUser className="gaming-avatar" />
-                                                </div>
-                                                <span className="avatar-username">{battle.creator?.username || 'Unknown'}</span>
-                                            </div>
-                                            <div className="running-match-info">
-                                                <span className="match-id">MATCH ID: #{battle.id ? battle.id.substring(0, 4) : '0000'}</span>
-                                                <span className="running-vs">VS</span>
-                                            </div>
-                                            <div className="avatar-column">
-                                                <div className="gaming-avatar-wrapper">
-                                                    <FaUser className="gaming-avatar" />
-                                                </div>
-                                                <span className="avatar-username">{battle.opponent?.username || 'Unknown'}</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                            <button className="scroll-arrow next" onClick={() => scrollList(runningScrollRef, 'right')}>
-                                <FaChevronRight />
-                            </button>
-                        </>
-                    )}
-                </div>
-            </div>
-            
-            {/* Room Code Input Modal */}
-            {showRoomInput && gameRoom && (
-                <div className="room-modal">
-                    <div className="room-modal-content">
-                        {console.log('RENDER - isCreator:', isCreator)}
-                        {console.log('RENDER - gameRoom:', gameRoom)}
-                        {console.log('RENDER - codeShared:', gameRoom.codeShared)}
-                        <h3>{isCreator ? 'Create Room Code' : 'Enter Room Code'}</h3>
-                        {isReconnecting && (
-                            <p style={{ color: '#e67e22', fontWeight: 600 }}>Reconnecting to room...</p>
-                        )}
-                        {opponentDisconnectedInfo && (
-                            <p style={{ color: '#e67e22', fontWeight: 600 }}>
-                                {opponentDisconnectedInfo.username || 'Opponent'} disconnected. Waiting up to 30s to reconnect...
-                            </p>
-                        )}
-                        <p>Opponent: {gameRoom.opponent?.username}</p>
-                        <p>Bet Amount: ₹{gameRoom.betAmount}</p>
-                        
-                        {/* ROOM CODE CREATOR VIEW */}
-                        {gameRoom.isRoomCodeCreator && (
-                            <>
-                                {/* Cancel button for creator before sharing code */}
-                                {!gameRoom.codeShared && (
-                                    <>
-                                        <div className="mobile-modal-status">
-    <span>{matchStatus}</span>
-    <span style={{ display: 'block', fontWeight: 500, color: '#e67e22', marginTop: 4 }}>
-        Time left: {roomCodeTimer}s
-    </span>
-</div>
-                                        <button 
-                                            className="cancel-match-btn"
-                                            onClick={handleCancelMatch}
-                                        >
-                                            Cancel Match
-                                        </button>
-                                        <div className="creator-instructions">
-                                            <p>1. Open Ludo King app</p>
-                                            <p>2. Create a room</p>
-                                            <p>3. Enter the room code below</p>
-                                        </div>
-                                        <input 
-                                            type="text" 
-                                            value={roomCode}
-                                            onChange={(e) => setRoomCode(e.target.value)}
-                                            placeholder="ENTER ROOM CODE"
-                                            maxLength={8}
-                                            className="room-code-input"
-                                        />
-                                        <div className="room-actions">
-                                            <button 
-                                                className="create-room-btn"
-                                                onClick={createRoomCode}
-                                                disabled={!roomCode || roomCode.trim().length < 4 || roomCode.trim().length > 12}
-                                            >
-                                                Share Code
-                                            </button>
-                                        </div>
-                                    </>
-                                )}
-                                
-                                {/* Room code creator after sharing code */}
-                                {gameRoom.codeShared && (
-                                    <>
-                                        <p>You've shared the room code. Wait for opponent to join.</p>
-                                        <div className="received-code">
-                                            {roomCode}
-                                        </div>
-                                        <div className="room-actions">
-    <button 
-        className="ready-btn"
-        onClick={handleReady}
-    >
-        I'M READY
-    </button>
-    <button
-        className="cancel-btn"
-        style={{marginLeft: '10px', background: '#e74c3c', color: '#fff'}} 
-        onClick={handleCancelMatch}
-    >
-        Cancel Match
-    </button>
-</div>
-                                    </>
-                                )}
-                            </>
-                        )}
-                        
-                        {/* ROOM CODE RECEIVER VIEW */}
-                        {!gameRoom.isRoomCodeCreator && (
-                            <>
-                                {/* Cancel button for receiver before code is shared */}
-                                {!gameRoom.codeShared && (
-                                    <>
-                                        <div className="mobile-modal-status">
-    <span>{matchStatus}</span>
-    <span style={{ display: 'block', fontWeight: 500, color: '#e67e22', marginTop: 4 }}>
-        Time left: {roomCodeTimer}s
-    </span>
-</div>
-                                        <button 
-                                            className="cancel-match-btn"
-                                            onClick={handleCancelMatch}
-                                        >
-                                            Cancel Match
-                                        </button>
-                                        <p>Your opponent is creating a room in Ludo King. Waiting for room code...</p>
-                                    </>
-                                )}
-                                
-                                {/* Room code receiver after receiving code */}
-                                {gameRoom.codeShared && (
-                                    <>
-                                        <p>Room code received. Join this room in Ludo King app.</p>
-                                        <div className="received-code">
-                                            {roomCode}
-                                        </div>
-                                        <div className="room-actions">
-    <button 
-        className="ready-btn"
-        onClick={handleReady}
-    >
-        I'M READY
-    </button>
-    <button
-        className="cancel-btn"
-        style={{marginLeft: '10px', background: '#e74c3c', color: '#fff'}} 
-        onClick={handleCancelMatch}
-    >
-        Cancel Match
-    </button>
-</div>
-                                    </>
-                                )}
-                            </>
-                        )}
-                    </div>
+            {openBattles.length > 0 && (
+                <div className="chips scroll" style={{ marginBottom: 10 }}>
+                    {STAKE_FILTERS.map((f) => (
+                        <button key={f.key} className={`chip ${stakeFilter === f.key ? 'on' : ''}`} onClick={() => setStakeFilter(f.key)}>{f.label}</button>
+                    ))}
                 </div>
             )}
-            
-            {/* Ready Status Modal */}
-            {gameRoom && gameRoom.roomCode && (isReady || opponentReady) && (
-                <div className="ready-modal">
-                    <div className="ready-modal-content">
-                        <h3>Game Room: {gameRoom.roomCode}</h3>
-                        <p>Opponent: {gameRoom.opponent?.username || 'Waiting...'}</p>
-                        <p>{matchStatus}</p>
-                        
-                        <div className="ready-status">
-                            <div className={`player-status ${isReady ? 'ready' : ''}`}>
-                                You: {isReady ? 'Ready ✓' : 'Not Ready'}
-                            </div>
-                            <div className={`player-status ${opponentReady ? 'ready' : ''}`}>
-                                Opponent: {opponentReady ? 'Ready ✓' : 'Not Ready'}
-                            </div>
-                        </div>
-                        
-                        {!isReady && (
-                            <button 
-                                className="ready-btn"
-                                onClick={handleReady}
-                            >
-                                I'm Ready
-                            </button>
-                        )}
-                    </div>
+
+            {myBattle && (
+                <BattleRow battle={myBattle} mine onDelete={() => handleDeleteBattle(myBattle.id)} />
+            )}
+
+            {openBattles.length === 0 ? (
+                <EmptyState icon={<LuSwords />} title="No open battles right now">
+                    Set a stake above and be the first. Players usually join within a minute.
+                </EmptyState>
+            ) : visibleBattles.length === 0 ? (
+                !myBattle && <p className="small muted center mt12">No battles in this range. Try another filter.</p>
+            ) : (
+                <div className="battle-list">
+                    {visibleBattles.map((battle) => (
+                        <BattleRow
+                            key={battle.id}
+                            battle={battle}
+                            joining={isJoiningBattle && joiningBattleId === battle.id}
+                            disabled={isJoiningBattle}
+                            onJoin={() => setJoinTarget(battle)}
+                        />
+                    ))}
                 </div>
             )}
-        </div>
+
+            <div className="sec">
+                <h2><span className="badge ok" style={{ padding: '3px 6px' }}><span className="pulse" /></span>Live battles <span className="count">{liveBattles.length}</span></h2>
+            </div>
+            {liveBattles.length === 0 ? (
+                <p className="small muted">No battles in progress yet.</p>
+            ) : (
+                liveBattles.map((battle) => <LiveRow key={battle.id} battle={battle} />)
+            )}
+
+            <JoinBattleSheet
+                battle={joinTarget}
+                username={username}
+                balance={walletBalance}
+                joining={isJoiningBattle}
+                onConfirm={confirmJoin}
+                onClose={() => { if (!isJoiningBattle) setJoinTarget(null); }}
+            />
+
+            <QuickMatchSheet
+                open={quickOpen && !roomVisible}
+                stake={quickStake}
+                onStake={setQuickStake}
+                balance={walletBalance}
+                queueing={queueing}
+                connected={connState === 'connected'}
+                onStart={handleQuickMatch}
+                onLeave={handleLeaveQueue}
+                onClose={() => { if (queueing) handleLeaveQueue(); closeQuick(); }}
+            />
+
+            {roomVisible && (
+                <MatchRoom
+                    gameRoom={gameRoom}
+                    username={username}
+                    roomCode={roomCode}
+                    onRoomCode={setRoomCode}
+                    isReady={isReady}
+                    opponentReady={opponentReady}
+                    timer={roomCodeTimer}
+                    matchStatus={matchStatus}
+                    isReconnecting={isReconnecting}
+                    opponentDisconnectedInfo={opponentDisconnectedInfo}
+                    onShareCode={createRoomCode}
+                    onReady={handleReady}
+                    onCancel={handleCancelMatch}
+                />
+            )}
+        </>
     );
 };
 
-export default PlayGames; 
+export default PlayGames;

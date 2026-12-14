@@ -6,8 +6,12 @@ import { io as ioClient } from 'socket.io-client';
 const require = createRequire(import.meta.url);
 const { supabase, startServer, stopServer, redisClient } = require('../server.cjs');
 const rooms = require('../lib/redisRooms.cjs');
+import { createFakeSupabase, installFake } from './helpers/fakeSupabase.mjs';
+import { seedAndShare, seedMatchedBattle, cleanupBattles, walletsFor, waitFor } from './helpers/match.mjs';
 
 let baseUrl;
+let fake;
+let restoreSupabase;
 
 const TOKENS = {
   'token-alice': { id: 'user-alice-1', email: 'alice@example.com' },
@@ -39,6 +43,8 @@ test.before(async () => {
     const user = TOKENS[token];
     return user ? { data: { user }, error: null } : { data: { user: null }, error: new Error('Invalid token') };
   };
+  fake = createFakeSupabase({ tables: { wallets: walletsFor(TOKENS), wallet_transactions: [], games: [], game_players: [] } });
+  restoreSupabase = installFake(supabase, fake);
   const srv = await startServer(0);
   baseUrl = `http://127.0.0.1:${srv.address().port}`;
   for (const code of ['PERS11', 'JOIN22', 'CONC33', 'DEL444', 'REST55', 'OWNR66']) {
@@ -51,6 +57,8 @@ test.after(async () => {
   for (const code of ['PERS11', 'JOIN22', 'CONC33', 'DEL444', 'REST55', 'OWNR66']) {
     await rooms.deleteRoom(redisClient, code).catch(() => {});
   }
+  await cleanupBattles(redisClient, Object.values(TOKENS).map((u) => u.id));
+  restoreSupabase();
   await stopServer();
 });
 
@@ -59,7 +67,7 @@ test('room creation and retrieval persist in Redis with reverse index', async ()
 
   const created = await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'PERS11',
       opponentId: 'user-bob-2',
@@ -82,41 +90,36 @@ test('room creation and retrieval persist in Redis with reverse index', async ()
   alice.disconnect();
 });
 
-test('joining a room persists both players and rejects a 3rd unauthorized user', async () => {
+test('sharing a room code puts both matched players in the room; outsiders cannot get in', async () => {
   const alice = await connectAndWait('token-alice');
   const bob = await connectAndWait('token-bob');
   const mallory = await connectAndWait('token-mallory');
 
-  await new Promise((resolve) => {
-    alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
-      username: 'alice',
-      roomCode: 'JOIN22',
-      opponentId: null,
-      opponentSocketId: null,
-      betAmount: 50
-    });
-  });
-
-  const [joinedPayload] = await Promise.all([
-    new Promise((resolve) => bob.once('roomJoined', resolve)),
-    new Promise((resolve) => alice.once('opponentJoined', resolve)),
-    Promise.resolve().then(() => bob.emit('joinWithRoomCode', { username: 'bob', roomCode: 'JOIN22' }))
+  const [, codeForBob] = await Promise.all([
+    waitFor(alice, 'roomCreated'),
+    waitFor(bob, 'roomCodeAvailable'),
+    Promise.resolve().then(() => seedAndShare(redisClient, TOKENS, alice, {
+      username: 'alice', roomCode: 'JOIN22', opponentId: 'user-bob-2', opponentSocketId: bob.id, betAmount: 50
+    }))
   ]);
-
-  assert.equal(joinedPayload.roomCode, 'JOIN22');
+  assert.equal(codeForBob.roomCode, 'JOIN22');
 
   const stored = await rooms.getRoom(redisClient, 'JOIN22');
   assert.equal(stored.players[0].userId, 'user-alice-1');
   assert.equal(stored.players[1].userId, 'user-bob-2');
   assert.equal(await rooms.getRoomCodeBySocket(redisClient, bob.id), 'JOIN22');
 
-  // 3rd user must be rejected with ROOM_FULL
-  const err = await new Promise((resolve) => {
-    mallory.once('roomError', resolve);
-    mallory.emit('joinWithRoomCode', { username: 'mallory', roomCode: 'JOIN22' });
+  // A 3rd user can neither rejoin the room nor take over the battle's room code
+  const rejoinErr = await new Promise((resolve) => {
+    mallory.once('rejoinError', resolve);
+    mallory.emit('rejoinRoom', { roomCode: 'JOIN22' });
   });
-  assert.match(err.message, /full/i);
+  assert.equal(rejoinErr.reason, 'NOT_A_MEMBER');
+  const shareErr = await new Promise((resolve) => {
+    mallory.once('roomError', resolve);
+    mallory.emit('createRoomCode', { battleId: 'seed-JOIN22', roomCode: 'MALL01' });
+  });
+  assert.match(shareErr.message, /Only the battle creator/i);
 
   await rooms.deleteRoom(redisClient, 'JOIN22');
   alice.disconnect();
@@ -130,7 +133,7 @@ test('concurrent playerReady mutations persist both ready states and claim deduc
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'CONC33',
       opponentId: 'user-bob-2',
@@ -163,33 +166,29 @@ test('cancelMatch deletes the room and reverse indexes from Redis', async () => 
   const alice = await connectAndWait('token-alice');
   const bob = await connectAndWait('token-bob');
 
-  const battleId = 'test-cancel-battle-1';
-  await redisClient.hSet('matchedBattles', battleId, JSON.stringify({
-    id: battleId,
+  const battleId = 'seed-cancel-1';
+  await seedMatchedBattle(redisClient, {
+    battleId,
     creator: { userId: 'user-alice-1', username: 'alice', socketId: alice.id },
     opponent: { userId: 'user-bob-2', username: 'bob', socketId: bob.id },
-    entryFee: 50,
-    status: 'matched'
-  }));
+    entryFee: 50
+  });
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
-      username: 'alice',
-      roomCode: 'DEL444',
-      opponentId: 'user-bob-2',
-      opponentSocketId: bob.id,
-      betAmount: 50
-    });
+    alice.emit('createRoomCode', { battleId, roomCode: 'DEL444' });
   });
 
-  await new Promise((resolve) => {
+  const cancelled = await new Promise((resolve) => {
     bob.once('matchCancelled', resolve);
-    alice.emit('cancelMatch', { battleId, roomCode: 'DEL444', username: 'alice' });
+    alice.emit('cancelMatch', { battleId });
   });
+  assert.equal(cancelled.reason, 'CANCELLED');
+  assert.match(cancelled.message, /cancelled by alice/i);
 
   assert.equal(await rooms.getRoom(redisClient, 'DEL444'), null);
   assert.equal(await rooms.getRoomCodeBySocket(redisClient, alice.id), null);
+  assert.equal(await redisClient.hGet('matchedBattles', battleId), null);
 
   alice.disconnect();
   bob.disconnect();
@@ -201,7 +200,7 @@ test('room state and ready status survive a Node.js server restart against the s
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REST55',
       opponentId: 'user-bob-2',
@@ -238,59 +237,3 @@ test('room state and ready status survive a Node.js server restart against the s
 
   await rooms.deleteRoom(redisClient, 'REST55');
 });
-
-test('startGame winning battle and Redis gameRoom agree on ownership', async () => {
-  const alice = await connectAndWait('token-alice');
-  const bob = await connectAndWait('token-bob');
-  const carol = await connectAndWait('token-carol');
-  const dave = await connectAndWait('token-dave');
-
-  const battleA = 'test-persist-battle-A';
-  const battleB = 'test-persist-battle-B';
-  await redisClient.hSet('runningBattles', battleA, JSON.stringify({
-    id: battleA,
-    entryFee: 75,
-    creator: { userId: 'user-alice-1', username: 'alice', socketId: alice.id },
-    opponent: { userId: 'user-bob-2', username: 'bob', socketId: bob.id },
-    status: 'running'
-  }));
-  await redisClient.hSet('runningBattles', battleB, JSON.stringify({
-    id: battleB,
-    entryFee: 75,
-    creator: { userId: 'user-carol-4', username: 'carol', socketId: carol.id },
-    opponent: { userId: 'user-dave-5', username: 'dave', socketId: dave.id },
-    status: 'running'
-  }));
-
-  const [resA, resB] = await Promise.all([
-    new Promise((resolve) => {
-      alice.once('gameCreated', (d) => resolve({ battle: battleA, type: 'created', d }));
-      alice.once('battleError', (e) => resolve({ battle: battleA, type: 'error', e }));
-      alice.emit('startGame', { battleId: battleA, roomCode: 'OWNR66' });
-    }),
-    new Promise((resolve) => {
-      carol.once('gameCreated', (d) => resolve({ battle: battleB, type: 'created', d }));
-      carol.once('battleError', (e) => resolve({ battle: battleB, type: 'error', e }));
-      carol.emit('startGame', { battleId: battleB, roomCode: 'OWNR66' });
-    })
-  ]);
-
-  const winner = [resA, resB].find((r) => r.type === 'created');
-  const loser = [resA, resB].find((r) => r.type === 'error');
-  assert.ok(winner);
-  assert.ok(loser);
-
-  const storedRoom = await rooms.getRoom(redisClient, 'OWNR66');
-  const storedWinnerBattle = JSON.parse(await redisClient.hGet('runningBattles', winner.battle));
-  assert.equal(storedRoom.battleId, winner.battle);
-  assert.equal(storedWinnerBattle.roomCode, 'OWNR66');
-
-  await rooms.deleteRoom(redisClient, 'OWNR66');
-  await redisClient.hDel('runningBattles', battleA);
-  await redisClient.hDel('runningBattles', battleB);
-  alice.disconnect();
-  bob.disconnect();
-  carol.disconnect();
-  dave.disconnect();
-});
-

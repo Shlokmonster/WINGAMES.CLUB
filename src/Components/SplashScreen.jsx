@@ -1,13 +1,19 @@
-import React from 'react';
+import { BrandLogo } from './ui';
 
-const SplashScreen = ({ fading }) => {
+export default function SplashScreen({ fading }) {
   return (
-    <div className={`splash-screen ${fading ? 'fade-out' : ''}`}>
-      <div className="splash-banner">
-        <h1 className="splash-text">WINGAMES.CLUB</h1>
+    <div className={`splash ${fading ? 'fading' : ''}`} aria-hidden="true">
+      <div className="rings">
+        <i style={{ width: 220, height: 220 }} />
+        <i style={{ width: 340, height: 340, opacity: 0.5 }} />
+        <i style={{ width: 470, height: 470, opacity: 0.25 }} />
       </div>
+      <div style={{ position: 'relative' }}>
+        <BrandLogo size={200} />
+        <p className="muted small mt8">Play Ludo. Win real cash.</p>
+        <div className="dots"><i /><i /><i /></div>
+      </div>
+      <p className="foot xs faint">18+ only · Skill gaming · India</p>
     </div>
   );
-};
-
-export default SplashScreen;
+}

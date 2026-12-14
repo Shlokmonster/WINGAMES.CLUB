@@ -1,49 +1,34 @@
-import React from "react";
+import { PageBar, BrandLogo } from '../Components/ui';
+import { SITE } from '../config/site';
 
-const AboutUs = () => {
+const GAMES = ['Ludo', 'Snakes & Ladders', 'Chess', '8 Ball Pool', 'Carrom', 'Tic Tac Toe', 'Archery', 'Quiz', 'Chinese Checkers'];
+const GENRES = ['Arcade', 'Action', 'Adventure', 'Sports & Racing', 'Strategy', 'Puzzle & Logic'];
+
+export default function AboutUs() {
   return (
-    <section className="about-us-section">
-      <h2 className="section-title">About Us</h2>
-      <p className="about-text">
-        <strong>WinGames.Club</strong> is a real-money gaming platform proudly owned and operated by RK Company
-        (“WinGames.Club” or “We” or “Us” or “Our”).
-      </p>
+    <>
+      <PageBar title="About us" />
+      <section className="hero-card" style={{ padding: 18 }}>
+        <BrandLogo size={132} className="about-logo" />
+        <p style={{ maxWidth: 'none', margin: '10px 0 0' }}>
+          <b style={{ color: 'var(--text)' }}>{SITE.name}</b> is a real-money skill-gaming platform for India, proudly owned and operated by RK Company.
+        </p>
+      </section>
 
-      <h3 className="section-subtitle">Our Business & Products</h3>
-      <p className="about-text">
-        We specialize in publishing high-quality HTML5 games, with a mission to eliminate the hassle of app installs and make gaming seamless, instant, and accessible.{" "}
-        <strong>WinGames.Club</strong> is a skill-based gaming platform available exclusively to users in India, hosted at{" "}
-        <a href="https://www.wingames.club" className="gold-link" target="_blank" rel="noopener noreferrer">
-          https://www.wingames.club
-        </a>. Players can participate in exciting Battles and Tournaments to win real cash prizes, which can be withdrawn through Paytm Wallet, Amazon Pay, Bank Transfer, Mobile Recharges, and more.
-      </p>
+      <div className="prose">
+        <h3>What we do</h3>
+        <p>We build skill-based HTML5 and multiplayer games you can play for real cash. Winnings can be withdrawn via UPI, Paytm Wallet, Amazon Pay, bank transfer or mobile recharge. Learn more at <a className="accent" href={`https://www.${SITE.domain}`}>www.{SITE.domain}</a>.</p>
 
-      <h3 className="section-subtitle">Our Games</h3>
-      <p className="about-text">
-        <strong>WinGames.Club</strong> offers a growing library of premium HTML5 games, finely optimized for low-end devices, rare browsers, and unstable network conditions. We feature games across various genres including:
-      </p>
-      <ul className="about-list">
-        <li>Arcade</li>
-        <li>Action</li>
-        <li>Adventure</li>
-        <li>Sports & Racing</li>
-        <li>Strategy</li>
-        <li>Puzzle & Logic</li>
-      </ul>
-      <p className="about-text">
-        We also offer an impressive range of multiplayer games such as Ludo, Chess, 8 Ball Pool, Carrom, Tic Tac Toe, Archery, Quiz, Chinese Checkers, and more!
-      </p>
-      <p className="about-text">
-        Some of our fan favorites include <em>Escape Run</em>, <em>Bubble Wipeout</em>, <em>Tower Twist</em>, <em>Cricket Gunda</em>, and <em>Ludo With Friends</em>.
-      </p>
-      <p className="about-text">
-        Are you a game developer or have a great idea for a new game? We'd love to hear from you! Reach out to us at{" "}
-        <a href="mailto:info@wingames.club" className="gold-link">
-          info@wingames.club
-        </a>.
-      </p>
-    </section>
+        <h3>Our games</h3>
+        <div className="chips">{GAMES.map((g) => <span key={g} className="chip">{g}</span>)}</div>
+        <p className="mt12">Plus single-player titles across {GENRES.join(', ')}. Fan favourites include Escape Run, Bubble Wipeout, Tower Twist, Cricket Gunda and Ludo With Friends.</p>
+
+        <h3>Fair play</h3>
+        <p>Every match result is checked by a person before payout. Fake screenshots and multiple accounts lead to a permanent ban.</p>
+
+        <h3>Contact</h3>
+        <p>Developers &amp; partners: <a className="accent" href={`mailto:${SITE.developerEmail}`}>{SITE.developerEmail}</a></p>
+      </div>
+    </>
   );
-};
-
-export default AboutUs;
+}

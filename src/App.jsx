@@ -1,153 +1,87 @@
-import React, { useState, useEffect, Suspense } from 'react';
-import { Routes, Route } from 'react-router-dom';
-import './App.css';
-import {
-    FaHome, FaWallet, FaHistory, FaShareAlt, FaBook, FaHeadset,
-    FaKeycdn, FaDice, FaCheck, FaGift, FaUserShield
-} from 'react-icons/fa';
+import React, { useEffect, useState, Suspense } from 'react';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { ToastContainer } from 'react-toastify';
+import 'react-toastify/dist/ReactToastify.css';
 
-// Import Components
-import Navbar from './Components/Navbar';
-import Sidebar from './Components/Sidebar';
-import Footer from './Components/Footer';
+import TopBar from './Components/layout/TopBar';
+import BottomTabs from './Components/layout/BottomTabs';
 import Auth from './Components/Auth';
-import Profile from './Components/Profile';
 import ProtectedRoute from './Components/ProtectedRoute';
 import SplashScreen from './Components/SplashScreen';
+import { PageLoader } from './Components/ui';
 
-// Import Pages with React.lazy for code splitting
+// Pages are code-split
 const Hero = React.lazy(() => import('./Pages/Hero'));
 const Support = React.lazy(() => import('./Pages/Support'));
 const KycPage = React.lazy(() => import('./Pages/Kyc'));
-const SharePage = React.lazy(() => import('./Pages/Share'));
 const PlayGames = React.lazy(() => import('./Pages/PlayGames'));
 const Wallet = React.lazy(() => import('./Pages/Wallet'));
 const History = React.lazy(() => import('./Pages/History'));
 const MatchVerification = React.lazy(() => import('./Pages/Matchverfication'));
 const ReferPage = React.lazy(() => import('./Pages/Refer'));
-const Admin = React.lazy(() => import('./Pages/Admin'));
 const AboutUs = React.lazy(() => import('./Pages/AboutUs'));
+const Account = React.lazy(() => import('./Components/Profile'));
+const ForgotPassword = React.lazy(() => import('./Pages/ForgotPassword'));
+const AdminDashboard = React.lazy(() => import('./Pages/admin/AdminDashboard'));
 
+// Full-screen flows that hide the top bar and tab bar.
+const BARE_ROUTES = ['/auth', '/forgot-password'];
 
 function App() {
-    const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-    const [showSplash, setShowSplash] = useState(true);
-    const [splashFading, setSplashFading] = useState(false);
-    
-    useEffect(() => {
-        // Start fade-out animation after 1.8 seconds
-        const fadeTimer = setTimeout(() => {
-            setSplashFading(true);
-        }, 1800);
-        
-        // Hide splash screen after 2 seconds (total animation time)
-        const hideTimer = setTimeout(() => {
-            setShowSplash(false);
-        }, 2300);
-        
-        // Clean up timers
-        return () => {
-            clearTimeout(fadeTimer);
-            clearTimeout(hideTimer);
-        };
-    }, []);
+  const [showSplash, setShowSplash] = useState(true);
+  const [splashFading, setSplashFading] = useState(false);
+  const { pathname } = useLocation();
 
-    const toggleSidebar = () => {
-        setIsSidebarOpen(!isSidebarOpen);
-    };
+  useEffect(() => {
+    const fade = setTimeout(() => setSplashFading(true), 1800);
+    const hide = setTimeout(() => setShowSplash(false), 2300);
+    return () => { clearTimeout(fade); clearTimeout(hide); };
+  }, []);
 
-    const closeSidebar = () => {
-        setIsSidebarOpen(false);
-    };
+  useEffect(() => { window.scrollTo(0, 0); }, [pathname]);
 
-    const sidebarItemsData = [
-        { to: '/', icon: <FaHome />, text: 'Home' },
-        { to: '/playgames', icon: <FaDice />, text: 'Play Games' },
-        { to: '/wallet', icon: <FaWallet />, text: 'Wallet' },
-        { to: '/history', icon: <FaHistory />, text: 'History' },
-        { to: '/refer', icon: <FaGift />, text: 'Refer & Earn' },
-        { to: '/kyc', icon: <FaKeycdn />, text: 'Kyc' },
-        { to: '/share', icon: <FaShareAlt />, text: 'Share' },
-        { to: '/support', icon: <FaHeadset />, text: 'Support' },
-        { to: '/match-verification', icon: <FaCheck />, text: 'Match Verification' },
-    ];
+  const bare = BARE_ROUTES.includes(pathname);
 
-    return (
-        <div className="mobile-viewport-wrapper">
-            <div className="app-container">
-                {showSplash && <SplashScreen fading={splashFading} />}
-                <Sidebar 
-                    isOpen={isSidebarOpen} 
-                    items={sidebarItemsData} 
-                    onClose={closeSidebar}
-                />
-
-                <div className={`main-content ${isSidebarOpen ? 'sidebar-open' : ''}`} id="main-content">
-                    <Navbar toggleSidebar={toggleSidebar} />
-
-                    <Suspense fallback={<Loader />}>
-                      <main className="game-area">
-                          <Routes>
-                              <Route path="/" element={<Hero />} />
-                              <Route path="/auth" element={<Auth />} />
-                              <Route path="/profile" element={
-                                  <ProtectedRoute>
-                                      <Profile />
-                                  </ProtectedRoute>
-                              } />
-                              <Route path="/playgames" element={
-                                  <ProtectedRoute>
-                                      <PlayGames />
-                                  </ProtectedRoute>
-                              } />
-                              <Route path="/wallet" element={
-                                  <ProtectedRoute>
-                                      <Wallet />
-                                  </ProtectedRoute>
-                              } />
-                              <Route path="/history" element={
-                                  <ProtectedRoute>
-                                      <History />
-                                  </ProtectedRoute>
-                              } />
-                              <Route path="/support" element={<Support />} />
-                              <Route path="/kyc" element={
-                                  <ProtectedRoute>
-                                      <KycPage />
-                                  </ProtectedRoute>
-                              } />
-                              <Route path="/share" element={<SharePage />} />
-                              <Route path="/match-verification" element={
-                                  <ProtectedRoute>
-                                      <MatchVerification />
-                                  </ProtectedRoute>
-                              } />
-                              <Route path="/aboutus" element={<AboutUs />} />
-                              <Route path="/refer" element={
-                                  <ProtectedRoute>
-                                      <ReferPage />
-                                  </ProtectedRoute>
-                              } />
-                          </Routes>
-                      </main>
-                    </Suspense>
-
-                    <Footer />
-                </div>
-            </div>
-        </div>
-    );
-}
-
-// Animated loader for Suspense fallback
-function Loader() {
   return (
-    <div className="lazy-loader">
-      <div className="circle-loader">
-        <div className="circle"></div>
-        <div className="circle"></div>
-        <div className="circle"></div>
-      </div>
+    <div className="app">
+      {showSplash && <SplashScreen fading={splashFading} />}
+      {!bare && <TopBar />}
+
+      <main className={`app-main ${bare ? 'no-tabs' : ''}`} key={pathname}>
+        <Suspense fallback={<PageLoader />}>
+          <Routes>
+            <Route path="/" element={<Hero />} />
+            <Route path="/auth" element={<Auth />} />
+            <Route path="/forgot-password" element={<ForgotPassword />} />
+            <Route path="/support" element={<Support />} />
+            <Route path="/aboutus" element={<AboutUs />} />
+            <Route path="/profile" element={<ProtectedRoute><Account /></ProtectedRoute>} />
+            <Route path="/playgames" element={<ProtectedRoute><PlayGames /></ProtectedRoute>} />
+            <Route path="/wallet" element={<ProtectedRoute><Wallet /></ProtectedRoute>} />
+            <Route path="/history" element={<ProtectedRoute><History /></ProtectedRoute>} />
+            <Route path="/kyc" element={<ProtectedRoute><KycPage /></ProtectedRoute>} />
+            <Route path="/match-verification" element={<ProtectedRoute><MatchVerification /></ProtectedRoute>} />
+            <Route path="/refer" element={<ProtectedRoute><ReferPage /></ProtectedRoute>} />
+            <Route path="/admin" element={<ProtectedRoute><AdminDashboard /></ProtectedRoute>} />
+            <Route path="/admin/password-resets" element={<Navigate to="/admin?tab=resets" replace />} />
+            {/* Share was merged into Refer & Earn */}
+            <Route path="/share" element={<Navigate to="/refer?share=1" replace />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </main>
+
+      {!bare && <BottomTabs />}
+
+      <ToastContainer
+        position="top-center"
+        autoClose={3500}
+        newestOnTop
+        closeOnClick
+        pauseOnFocusLoss={false}
+        theme="dark"
+        limit={3}
+      />
     </div>
   );
 }

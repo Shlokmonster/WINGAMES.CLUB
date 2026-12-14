@@ -1,77 +1,59 @@
-import React from 'react';
-import { FaInstagram, FaPhone, FaTelegram } from 'react-icons/fa';
-import { MdEmail } from 'react-icons/md';
-import GameCard from '../Components/GameCard';
+import { useState } from 'react';
+import { LuHeadset, LuMessageCircle, LuPhone, LuSend, LuInstagram, LuMail, LuChevronRight, LuChevronDown } from 'react-icons/lu';
+import { PageBar } from '../Components/ui';
+import { SITE, RULES } from '../config/site';
 
-function Support() {
-    // Data for contact/support cards with React icons
-    const contactCardsData = [
-        { 
-            icon: <FaInstagram size={40} color="#E1306C" />,
-            alt: 'Instagram', 
-            text: 'Instagram', 
-            link: 'https://instagram.com/youraccount',
-            description: 'Follow us for updates and announcements'
-        },
-        { 
-            icon: <FaPhone size={40} color="#25D366" />,
-            alt: 'Phone', 
-            text: 'Phone Support', 
-            link: 'tel:+919351539220',
-            description: '24/7 Customer Support'
-        },
-        { 
-            icon: <FaTelegram size={40} color="#0088cc" />,
-            alt: 'Telegram', 
-            text: 'Telegram Channel', 
-            link: 'https://t.me/+919351539220',
-            description: 'Join our community channel'
-        },
-        { 
-            icon: <MdEmail size={40} color="#EA4335" />,
-            alt: 'Email', 
-            text: 'Email Support', 
-            link: 'mailto:wingameshelp@gmail.com',
-            description: 'Get help via email'
-        },
-    ];
+const FAQ = [
+  { q: 'My deposit isn\'t showing yet', a: 'Deposits are checked by hand and usually credited within 10–30 minutes. Make sure you entered the correct UTR. If it\'s been over an hour, message us with the UTR.' },
+  { q: 'Why can\'t I withdraw?', a: `Withdrawals unlock once you've played your total deposit at least once. The ₹${RULES.signupBonus} welcome bonus can only be withdrawn after your first deposit of ₹${RULES.minDeposit} or more. Your Wallet shows exactly what's left.` },
+  { q: 'Opponent isn\'t sharing the room code', a: `If no code arrives within ${RULES.roomCodeSeconds / 60} minutes, the match is cancelled automatically and nothing is deducted.` },
+  { q: 'I forgot my password', a: 'Tap "Forgot password?" on the sign-in screen. Our team will WhatsApp you a temporary password.' },
+];
 
-    // Support component now only returns the content for its route
-    // The className="game-area" applied in App.jsx might need adjustment
-    // depending on how you want the support page styled.
-    // You might want a different className on the <main> tag in App.jsx
-    // or wrap this content in a div with specific styles.
-    return (
-        <div className="support-container">
-            <div className="support-header">
-                <h1>Support & Contact</h1>
-                <p>We're here to help! Choose your preferred way to reach us.</p>
-            </div>
-            <div className="support-cards-grid">
-                {contactCardsData.map((card, index) => (
-                    <a 
-                        key={index} 
-                        href={card.link} 
-                        className="support-card"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                    >
-                        <div className="support-card-content">
-                            <div className="support-card-icon">
-                                {card.icon}
-                            </div>
-                            <h3>{card.text}</h3>
-                            <p>{card.description}</p>
-                        </div>
-                    </a>
-                ))}
-            </div>
-            <div className="support-footer">
-                <p>Response time: Usually within 24 hours</p>
-                <p>Available 24/7 for urgent matters</p>
-            </div>
+const CHANNELS = [
+  { icon: LuPhone, color: '#25D366', title: 'Call us', sub: SITE.supportPhone, href: SITE.supportPhoneHref },
+  { icon: LuSend, color: '#229ED9', title: 'Telegram channel', sub: 'Updates & community', href: SITE.telegramHref },
+  { icon: LuInstagram, color: '#E1306C', title: 'Instagram', sub: 'Announcements', href: SITE.instagramHref },
+  { icon: LuMail, color: '#EA4335', title: 'Email', sub: SITE.supportEmail, href: `mailto:${SITE.supportEmail}` },
+];
+
+export default function Support() {
+  const [open, setOpen] = useState(null);
+  return (
+    <>
+      <PageBar title="Support" />
+      <div className="card support-hero">
+        <div className="row">
+          <span className="ico ok"><LuHeadset /></span>
+          <div className="grow"><b>We're here to help</b><small className="muted" style={{ display: 'block' }}>Usually reply within 24 hours</small></div>
+          <span className="badge ok"><span className="pulse" />24/7</span>
         </div>
-    );
-}
+        <a className="btn ok mt12" href={SITE.supportWhatsAppHref} target="_blank" rel="noreferrer"><LuMessageCircle />Chat on WhatsApp</a>
+      </div>
 
-export default Support;
+      <div className="sec"><h2>Other ways to reach us</h2></div>
+      <div className="menu">
+        {CHANNELS.map((c) => (
+          <a className="list-row" key={c.title} href={c.href} target={c.href.startsWith('http') ? '_blank' : undefined} rel="noreferrer">
+            <span className="ico" style={{ background: `${c.color}24`, color: c.color }}><c.icon /></span>
+            <div className="grow"><b>{c.title}</b><small>{c.sub}</small></div>
+            <LuChevronRight className="chev" />
+          </a>
+        ))}
+      </div>
+
+      <div className="sec"><h2>Common questions</h2></div>
+      <div className="menu">
+        {FAQ.map((f, i) => (
+          <div key={f.q} className="faq">
+            <button className="list-row" style={{ width: '100%', textAlign: 'left' }} onClick={() => setOpen(open === i ? null : i)} aria-expanded={open === i}>
+              <div className="grow"><b style={{ fontWeight: 600, fontSize: 13.5 }}>{f.q}</b></div>
+              {open === i ? <LuChevronDown className="chev" /> : <LuChevronRight className="chev" />}
+            </button>
+            {open === i && <p className="small muted faq-a">{f.a}</p>}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}

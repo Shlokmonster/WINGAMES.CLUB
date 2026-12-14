@@ -1,8 +1,11 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
-import './index.css'
+import './styles/theme.css'
+import './styles/ui.css'
+import './styles/pages.css'
 import App from './App.jsx'
+import { SessionProvider } from './lib/session'
 import { toast } from 'react-toastify';
 
 // PWA install prompt support
@@ -15,7 +18,9 @@ window.addEventListener('beforeinstallprompt', (e) => {
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <BrowserRouter>
-      <App />
+      <SessionProvider>
+        <App />
+      </SessionProvider>
     </BrowserRouter>
   </React.StrictMode>,
 );
@@ -35,7 +40,7 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
               // New version available - show toast notification
               toast.info(
                 <span>
-                  A new version is available. <button style={{color: '#FFD700', background: 'none', border: 'none', cursor: 'pointer', fontWeight: 600}} onClick={() => window.location.reload()}>Tap to update</button>
+                  A new version is available. <button style={{ color: 'var(--accent)', fontWeight: 700 }} onClick={() => window.location.reload()}>Tap to update</button>
                 </span>,
                 { autoClose: false, closeOnClick: false, position: 'bottom-center', toastId: 'sw-update-toast' }
               );

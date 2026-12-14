@@ -1,0 +1,162 @@
+/* ==========================================================
+   WINGAMES.CLUB — Neon Arena theme
+   Design tokens + base styles. Every colour in the app should
+   come from these variables; don't hard-code hex values in pages.
+   ========================================================== */
+
+:root {
+  /* surfaces */
+  --bg: #08080A;
+  --bg-tint: radial-gradient(120% 50% at 50% -10%, rgba(198, 244, 50, .09), transparent 60%);
+  --surface: #121215;
+  --surface-2: #1A1A1F;
+  --surface-3: #232329;
+  --line: rgba(255, 255, 255, .07);
+  --line-strong: rgba(255, 255, 255, .14);
+
+  /* text */
+  --text: #F4F4F5;
+  --muted: #8F8F99;
+  --faint: #5A5A63;
+
+  /* brand */
+  --accent: #C6F432;
+  --accent-2: #8FD11A;
+  --accent-ink: #0B1000;
+  --accent-soft: rgba(198, 244, 50, .11);
+  --accent-line: rgba(198, 244, 50, .32);
+  --glow: 0 10px 30px -10px rgba(198, 244, 50, .45);
+  --accent-fg: #C6F432;          /* accent used as TEXT (deeper in light mode for contrast) */
+
+  /* status */
+  --ok: #22D3EE;     --ok-soft: rgba(34, 211, 238, .14);
+  --warn: #FB923C;   --warn-soft: rgba(251, 146, 60, .14);
+  --danger: #FF5C7A; --danger-soft: rgba(255, 92, 122, .14);
+  --info: #A78BFA;   --info-soft: rgba(167, 139, 250, .14);
+  --ok-ink: #031418;   /* text on solid --ok buttons */
+
+  /* chrome */
+  --bg-outer: #040405;           /* page colour outside the 480px app column */
+  --shadow-lg: 0 20px 40px rgba(0, 0, 0, .5);
+  --scrim: rgba(0, 0, 0, .62);
+  --logo-ring: rgba(255, 255, 255, .08);
+  --logo-glow: rgba(212, 160, 23, .35);
+
+  /* ludo token colours — player identity, constant */
+  --t-red: #EF4444; --t-green: #22C55E; --t-yellow: #FACC15; --t-blue: #3B82F6;
+
+  /* shape & type */
+  --r-sm: 10px; --r: 14px; --r-lg: 20px; --r-xl: 26px;
+  --font-display: 'Outfit', system-ui, sans-serif;
+  --font-body: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+
+  /* layout */
+  --app-max: 480px;
+  --topbar-h: 60px;
+  --tabs-h: 74px;
+
+  color-scheme: dark;
+}
+
+/* ----------------------------------------------------------
+   Light theme — follows the device setting automatically
+   (no toggle). Same layout, brighter surfaces, deeper accents
+   so text stays readable on white.
+   ---------------------------------------------------------- */
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #F3F4EE;
+    --bg-tint: radial-gradient(120% 50% at 50% -10%, rgba(132, 204, 22, .16), transparent 60%);
+    --surface: #FFFFFF;
+    --surface-2: #F0F1EA;
+    --surface-3: #E3E6DC;
+    --line: rgba(20, 28, 0, .09);
+    --line-strong: rgba(20, 28, 0, .18);
+
+    --text: #121410;
+    --muted: #5D6358;
+    --faint: #979C91;
+
+    --accent: #C6F432;             /* fills stay electric lime, with dark ink */
+    --accent-2: #A3E635;
+    --accent-ink: #0B1000;
+    --accent-soft: rgba(132, 204, 22, .16);
+    --accent-line: rgba(101, 163, 13, .45);
+    --accent-fg: #3F6212;
+    --glow: 0 10px 24px -12px rgba(101, 163, 13, .55);
+
+    --ok: #0E7490;     --ok-soft: rgba(14, 116, 144, .11);
+    --warn: #C2410C;   --warn-soft: rgba(194, 65, 12, .11);
+    --danger: #BE123C; --danger-soft: rgba(190, 18, 60, .10);
+    --info: #6D28D9;   --info-soft: rgba(109, 40, 217, .10);
+    --ok-ink: #FFFFFF;
+
+    --bg-outer: #E6E8E0;
+    --shadow-lg: 0 18px 40px -12px rgba(20, 28, 0, .22);
+    --scrim: rgba(18, 20, 16, .45);
+    --logo-ring: rgba(0, 0, 0, .12);
+    --logo-glow: rgba(120, 90, 10, .35);
+
+    color-scheme: light;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.45;
+  background: var(--bg-outer);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  min-height: 100dvh;
+}
+img { max-width: 100%; display: block; }
+a { color: inherit; text-decoration: none; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 0; background: none; }
+button:disabled { cursor: not-allowed; }
+input, textarea { border: 0; outline: 0; background: none; min-width: 0; }
+input::placeholder, textarea::placeholder { color: var(--faint); }
+input[type=number]::-webkit-outer-spin-button,
+input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+input[type=number] { -moz-appearance: textfield; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+::selection { background: var(--accent); color: var(--accent-ink); }
+
+/* react-icons sizing inside our components */
+.ic { width: 18px; height: 18px; flex: none; }
+
+/* helpers */
+.h-display { font-family: var(--font-display); font-weight: 800; letter-spacing: -.3px; }
+.overline { font-size: 10.5px; letter-spacing: 1.6px; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.accent { color: var(--accent-fg); }
+.text-ok { color: var(--ok); }
+.text-danger { color: var(--danger); }
+.text-warn { color: var(--warn); }
+.num { font-variant-numeric: tabular-nums; }
+.small { font-size: 12.5px; }
+.xs { font-size: 11px; }
+.center { text-align: center; }
+.row { display: flex; align-items: center; gap: 10px; }
+.between { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.stack { display: grid; gap: 10px; }
+.grow { flex: 1; min-width: 0; }
+.mt4 { margin-top: 4px; } .mt8 { margin-top: 8px; } .mt12 { margin-top: 12px; }
+.mt16 { margin-top: 16px; } .mt20 { margin-top: 20px; } .mt24 { margin-top: 24px; }
+.divider { height: 1px; background: var(--line); margin: 14px 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+@keyframes wg-spin { to { transform: rotate(360deg); } }
+@keyframes wg-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+@keyframes wg-fade-up { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes wg-sheet-in { from { transform: translateY(100%); } to { transform: none; } }
+@keyframes wg-dots { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}

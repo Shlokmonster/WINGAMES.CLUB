@@ -13,8 +13,12 @@ const {
   processDueDisconnectExpiries
 } = require('../server.cjs');
 const rooms = require('../lib/redisRooms.cjs');
+import { createFakeSupabase, installFake } from './helpers/fakeSupabase.mjs';
+import { seedAndShare, cleanupBattles, walletsFor } from './helpers/match.mjs';
 
 let baseUrl;
+let fake;
+let restoreSupabase;
 let fakeNow = 1700000000000;
 
 const TOKENS = {
@@ -46,6 +50,8 @@ const TEST_ROOMS = [
 ];
 
 test.before(async () => {
+  fake = createFakeSupabase({ tables: { wallets: walletsFor(TOKENS), wallet_transactions: [], games: [], game_players: [] } });
+  restoreSupabase = installFake(supabase, fake);
   supabase.auth.getUser = async (token) => {
     const user = TOKENS[token];
     return user ? { data: { user }, error: null } : { data: { user: null }, error: new Error('Invalid token') };
@@ -69,6 +75,8 @@ test.after(async () => {
     await rooms.deleteRoom(redisClient, code).catch(() => {});
   }
   await redisClient.del(rooms.DISCONNECT_DEADLINES_KEY);
+  await cleanupBattles(redisClient, Object.values(TOKENS).map((u) => u.id));
+  restoreSupabase();
   await stopServer();
 });
 
@@ -79,7 +87,7 @@ test('disconnect marks player disconnected with 30s deadline and preserves room 
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REC111',
       opponentId: 'user-bob-2',
@@ -121,7 +129,7 @@ test('authenticated original player reconnects within 30s, restores snapshot, an
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REC222',
       opponentId: 'user-bob-2',
@@ -174,7 +182,7 @@ test('unrelated authenticated user cannot rejoin or take another participant slo
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REC333',
       opponentId: 'user-bob-2',
@@ -189,11 +197,11 @@ test('unrelated authenticated user cannot rejoin or take another participant slo
   });
   assert.equal(rejoinErr.reason, 'NOT_A_MEMBER');
 
-  const joinErr = await new Promise((resolve) => {
+  const shareErr = await new Promise((resolve) => {
     mallory.once('roomError', resolve);
-    mallory.emit('joinWithRoomCode', { username: 'mallory', roomCode: 'REC333' });
+    mallory.emit('createRoomCode', { battleId: 'seed-REC333', roomCode: 'MALL02' });
   });
-  assert.match(joinErr.message, /full/i);
+  assert.match(shareErr.message, /Only the battle creator/i);
 
   alice.disconnect();
   bob.disconnect();
@@ -207,7 +215,7 @@ test('stale socket disconnect and stale expiry timer cannot affect recovered roo
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REC444',
       opponentId: 'user-bob-2',
@@ -264,7 +272,7 @@ test('unrecovered player expires after 30s deadline and emits roomAbandoned', as
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REC555',
       opponentId: 'user-bob-2',
@@ -310,7 +318,7 @@ test('room survives server restart during grace period and reconnects before dea
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REC666',
       opponentId: 'user-bob-2',
@@ -360,7 +368,7 @@ test('expired disconnect deadline is processed on server restart recovery', asyn
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REC777',
       opponentId: 'user-bob-2',
@@ -438,7 +446,7 @@ test('reconnect 1ms before deadline succeeds, while reconnect at exact 30s deadl
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'REC999',
       opponentId: 'user-bob-2',
@@ -505,7 +513,7 @@ test('stale socket cannot mutate room via playerReady after rebinding', async ()
 
   await new Promise((resolve) => {
     alice.once('roomCreated', resolve);
-    alice.emit('createRoomCode', {
+    seedAndShare(redisClient, TOKENS, alice, {
       username: 'alice',
       roomCode: 'RECA11',
       opponentId: 'user-bob-2',
@@ -547,95 +555,67 @@ test('stale socket cannot mutate room via playerReady after rebinding', async ()
 
 test('reconnection and repeated playerReady do not trigger duplicate wallet deductions', async () => {
   fakeNow = 1700000160000;
-  const originalFrom = supabase.from.bind(supabase);
-  let walletUpdates = 0;
-  let transactionInserts = 0;
+  const balanceOf = (id) => fake.db.wallets.find((w) => w.user_id === id).balance;
+  const betCount = () => fake.db.wallet_transactions.filter((t) => t.type === 'bet' && t.metadata?.room_code === 'RECB22').length;
+  const aliceBefore = balanceOf('user-alice-1');
+  const bobBefore = balanceOf('user-bob-2');
 
-  supabase.from = (table) => {
-    if (table === 'wallets') {
-      return {
-        select: () => ({
-          eq: () => ({
-            single: async () => ({ data: { balance: 1000, total_bet_amount: 0 }, error: null })
-          })
-        }),
-        update: () => ({
-          eq: async () => {
-            walletUpdates += 1;
-            return { error: null };
-          }
-        })
-      };
-    }
-    if (table === 'wallet_transactions') {
-      return {
-        insert: async () => {
-          transactionInserts += 1;
-          return { error: null };
-        }
-      };
-    }
-    return originalFrom(table);
-  };
+  const alice = await connectAndWait('token-alice');
+  const bob1 = await connectAndWait('token-bob');
 
-  try {
-    const alice = await connectAndWait('token-alice');
-    const bob1 = await connectAndWait('token-bob');
-
-    await new Promise((resolve) => {
-      alice.once('roomCreated', resolve);
-      alice.emit('createRoomCode', {
-        username: 'alice',
-        roomCode: 'RECB22',
-        opponentId: 'user-bob-2',
-        opponentSocketId: bob1.id,
-        betAmount: 100
-      });
+  await new Promise((resolve) => {
+    alice.once('roomCreated', resolve);
+    seedAndShare(redisClient, TOKENS, alice, {
+      username: 'alice',
+      roomCode: 'RECB22',
+      opponentId: 'user-bob-2',
+      opponentSocketId: bob1.id,
+      betAmount: 100
     });
+  });
 
-    // Both players mark ready -> deductions execute once (2 players)
-    await Promise.all([
-      new Promise((resolve) => alice.once('gameStart', resolve)),
-      new Promise((resolve) => bob1.once('gameStart', resolve)),
-      Promise.resolve().then(() => {
-        alice.emit('playerReady', { roomCode: 'RECB22', username: 'alice' });
-        bob1.emit('playerReady', { roomCode: 'RECB22', username: 'bob' });
-      })
-    ]);
+  // Both players mark ready -> entry fees taken once each
+  await Promise.all([
+    new Promise((resolve) => alice.once('gameStart', resolve)),
+    new Promise((resolve) => bob1.once('gameStart', resolve)),
+    Promise.resolve().then(() => {
+      alice.emit('playerReady', { roomCode: 'RECB22' });
+      bob1.emit('playerReady', { roomCode: 'RECB22' });
+    })
+  ]);
 
-    // Allow async Supabase deduction loop to settle
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.equal(walletUpdates, 2);
-    assert.equal(transactionInserts, 2);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(balanceOf('user-alice-1'), aliceBefore - 100);
+  assert.equal(balanceOf('user-bob-2'), bobBefore - 100);
+  assert.equal(betCount(), 2);
 
-    // Bob disconnects, reconnects, and emits playerReady again
-    const oppDisc = new Promise((resolve) => alice.once('opponentDisconnected', resolve));
-    bob1.disconnect();
-    await oppDisc;
+  // Once the game has started, leaving the site (e.g. to upload the result) must not abandon it
+  const noDisconnectNotice = new Promise((resolve, reject) => {
+    const h = () => reject(new Error('started game should not track disconnects'));
+    alice.once('opponentDisconnected', h);
+    setTimeout(() => { alice.off('opponentDisconnected', h); resolve(); }, 300);
+  });
+  bob1.disconnect();
+  await noDisconnectNotice;
 
-    const bob2 = await connectAndWait('token-bob');
-    const snapshot = await new Promise((resolve) => {
-      bob2.once('roomSnapshot', resolve);
-      bob2.emit('rejoinRoom', { roomCode: 'RECB22' });
-    });
-    assert.equal(snapshot.deductionsProcessed, true);
+  // Bob comes back and presses Ready again: he gets the start signal but pays nothing more
+  const bob2 = await connectAndWait('token-bob');
+  const snapshot = await new Promise((resolve) => {
+    bob2.once('roomSnapshot', resolve);
+    bob2.emit('rejoinRoom', { roomCode: 'RECB22' });
+  });
+  assert.equal(snapshot.deductionsProcessed, true);
+  assert.equal(snapshot.status, 'active');
 
-    await new Promise((resolve) => {
-      bob2.once('gameStart', resolve);
-      bob2.emit('playerReady', { roomCode: 'RECB22', username: 'bob' });
-    });
+  await new Promise((resolve) => {
+    bob2.once('gameStart', resolve);
+    bob2.emit('playerReady', { roomCode: 'RECB22' });
+  });
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.equal(walletUpdates, 2, 'Wallet deductions must not repeat after reconnect');
-    assert.equal(transactionInserts, 2, 'Wallet transaction inserts must not repeat after reconnect');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(balanceOf('user-bob-2'), bobBefore - 100, 'Wallet deductions must not repeat after reconnect');
+  assert.equal(betCount(), 2, 'Wallet transaction inserts must not repeat after reconnect');
 
-    const stored = await rooms.getRoom(redisClient, 'RECB22');
-    assert.equal(stored.deductionsProcessed, true);
-
-    alice.disconnect();
-    bob2.disconnect();
-  } finally {
-    supabase.from = originalFrom;
-  }
+  alice.disconnect();
+  bob2.disconnect();
 });
-

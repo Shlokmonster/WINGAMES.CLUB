@@ -1,278 +1,211 @@
-import React, { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { toast } from 'react-toastify';
+import { LuTrophy, LuX, LuUpload, LuCheck, LuClock, LuWallet, LuHourglass, LuSwords, LuImage } from 'react-icons/lu';
+
 import { supabase } from '../lib/supabase';
-import { FaUpload, FaSpinner } from 'react-icons/fa';
-import { ToastContainer, toast } from 'react-toastify';
-import 'react-toastify/dist/ReactToastify.css';
+import { api } from '../lib/api';
+import { useSession } from '../lib/useSession';
+import { Avatar, PageBar, Spinner } from '../Components/ui';
+import { rupees, formatDateTime, formatTime } from '../lib/format';
+
+const MAX_BYTES = 5 * 1024 * 1024;
+
+function readLastGame() {
+  try { return JSON.parse(localStorage.getItem('lastGameInfo') || 'null'); } catch { return null; }
+}
+
+function Steps() {
+  return (
+    <>
+      <div className="stepper"><i className="done" /><i className="done" /><i className="done" /><i className="now" /></div>
+      <div className="steps-l"><span>Matched</span><span>Room code</span><span>Ready</span><span className="on">Result</span></div>
+    </>
+  );
+}
+
+/** What the player sees after reporting: under review, disputed, won, lost or refunded. */
+function ResultStatus({ result, onPlay, onHistory }) {
+  const { outcome, myReport, disputed, prize, betAmount, roomCode, decisionNote } = result;
+  let icon = LuHourglass; let tone = 'warn'; let title; let body; let steps = null;
+
+  if (outcome === 'won') {
+    icon = LuTrophy; tone = 'ok'; title = `You won ${rupees(prize)}`;
+    body = <>The admin confirmed your win in room <b style={{ color: 'var(--text)' }}>{roomCode}</b>. {rupees(prize)} has been added to your wallet.</>;
+  } else if (outcome === 'lost') {
+    icon = LuX; tone = 'mute'; title = 'Match settled';
+    body = <>The admin confirmed your opponent won room <b style={{ color: 'var(--text)' }}>{roomCode}</b>.</>;
+  } else if (outcome === 'refunded') {
+    icon = LuWallet; tone = 'info'; title = `${rupees(betAmount)} refunded`;
+    body = <>The admin cancelled room <b style={{ color: 'var(--text)' }}>{roomCode}</b> and returned your entry fee to your wallet.</>;
+  } else if (myReport === 'lost') {
+    icon = LuX; tone = 'mute'; title = 'Match closed';
+    body = <>Thanks for reporting honestly. You declared a loss for room <b style={{ color: 'var(--text)' }}>{roomCode}</b>. An admin will settle the match.</>;
+  } else {
+    title = disputed ? 'Result disputed' : 'Result submitted';
+    body = disputed
+      ? <>Your opponent also says they won. An admin is checking both screenshots, and the {rupees(prize)} prize stays on hold until they decide.</>
+      : <>An admin checks every result. Your <b className="text-ok">{rupees(prize)}</b> is credited as soon as it's approved.</>;
+    steps = (
+      <div className="card mt20" style={{ textAlign: 'left' }}>
+        <div className="list-row"><span className="ico sm ok" style={{ borderRadius: '50%' }}><LuCheck /></span><div className="grow"><b>Screenshot uploaded</b><small>{formatTime(result.reportedAt)}</small></div></div>
+        <div className="list-row"><span className={`ico sm ${disputed ? 'danger' : 'warn'}`} style={{ borderRadius: '50%' }}><LuClock /></span><div className="grow"><b>{disputed ? 'Both players claimed the win' : 'Being checked'}</b><small>{disputed ? 'The admin decides who won' : 'An admin is reviewing it'}</small></div><span className={`badge ${disputed ? 'danger' : 'warn'}`}>{disputed ? 'Disputed' : 'Pending'}</span></div>
+        <div className="list-row" style={{ opacity: 0.45 }}><span className="ico sm mute" style={{ borderRadius: '50%' }}><LuWallet /></span><div className="grow"><b>{rupees(prize)} credited to your wallet</b><small>After approval</small></div></div>
+      </div>
+    );
+  }
+  const Icon = icon;
+  return (
+    <div className="center" style={{ paddingTop: 20 }}>
+      <span className={`ico ${tone}`} style={{ width: 78, height: 78, borderRadius: 24, margin: '0 auto' }}><Icon size={36} /></span>
+      <h1 className="h-display mt16" style={{ fontSize: 24 }}>{title}</h1>
+      <p className="small muted mt8" style={{ lineHeight: 1.55, padding: '0 10px' }}>{body}</p>
+      {decisionNote && <div className="banner info mt12" style={{ textAlign: 'left' }}><span><b>Admin note:</b> {decisionNote}</span></div>}
+      {steps}
+      <button className="btn primary mt20" onClick={onPlay}><LuSwords />Play another battle</button>
+      <button className="btn ghost mt8" onClick={onHistory}>View in history</button>
+    </div>
+  );
+}
 
 export function MatchVerification() {
-    const [roomCode, setRoomCode] = useState('');
-    const [hasLost, setHasLost] = useState(false);
-    const [loadingLost, setLoadingLost] = useState(false);
-    const [screenshot, setScreenshot] = useState(null);
-    const [uploading, setUploading] = useState(false);
-    const [user, setUser] = useState(null);
-    const [previewUrl, setPreviewUrl] = useState(null);
-    const [lastGameInfo, setLastGameInfo] = useState(null);
-    const [validRoomCodes, setValidRoomCodes] = useState([]);
-    const [roomCodeError, setRoomCodeError] = useState('');
+  const navigate = useNavigate();
+  const { user } = useSession();
+  const [lastGame] = useState(readLastGame);
+  const [roomCode, setRoomCode] = useState(lastGame?.roomCode || '');
+  const [outcome, setOutcome] = useState(null); // 'won' | 'lost'
+  const [screenshot, setScreenshot] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [savingLoss, setSavingLoss] = useState(false);
+  const [result, setResult] = useState(null); // server view of this match once reported
+  const [checking, setChecking] = useState(Boolean(lastGame?.roomCode));
 
-    useEffect(() => {
-        // Get current user
-        const getCurrentUser = async () => {
-            const { data: { user } } = await supabase.auth.getUser();
-            setUser(user);
-        };
-        getCurrentUser();
+  const code = roomCode.trim().toUpperCase();
+  const stake = Number(lastGame?.betAmount) || 0;
 
-        // Get last game info from localStorage
-        const storedGameInfo = localStorage.getItem('lastGameInfo');
-        if (storedGameInfo) {
-            const gameInfo = JSON.parse(storedGameInfo);
-            setLastGameInfo(gameInfo);
-            setRoomCode(gameInfo.roomCode);
-        }
-    }, []);
+  // If this match was already reported (or settled), show its status instead of the form.
+  useEffect(() => {
+    if (!user || !lastGame?.roomCode) { setChecking(false); return; }
+    api(`/api/match-results/${encodeURIComponent(lastGame.roomCode.trim().toUpperCase())}`)
+      .then((r) => { if (r.myReport || r.outcome !== 'pending') setResult(r); })
+      .catch(() => { /* not found yet: show the form */ })
+      .finally(() => setChecking(false));
+  }, [user, lastGame]);
 
-    useEffect(() => {
-        // Get current user
-        const getCurrentUser = async () => {
-            const { data: { user } } = await supabase.auth.getUser();
-            setUser(user);
-        };
-        getCurrentUser();
+  useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
 
-        // Get last game info from localStorage
-        const storedGameInfo = localStorage.getItem('lastGameInfo');
-        if (storedGameInfo) {
-            const gameInfo = JSON.parse(storedGameInfo);
-            setLastGameInfo(gameInfo);
-            setRoomCode(gameInfo.roomCode);
-        }
-    }, []);
+  const onFile = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) { toast.error('Choose an image file'); return; }
+    if (file.size > MAX_BYTES) { toast.error('Screenshot must be under 5 MB'); return; }
+    setScreenshot(file);
+    setPreviewUrl(URL.createObjectURL(file));
+  };
 
-    const handleScreenshotChange = (e) => {
-        const file = e.target.files[0];
-        if (file) {
-            if (file.size > 5 * 1024 * 1024) { // 5MB limit
-                toast.error('File size should be less than 5MB');
-                return;
-            }
-            setScreenshot(file);
-            // Create preview URL
-            const url = URL.createObjectURL(file);
-            setPreviewUrl(url);
-        }
-    };
+  async function submitWin() {
+    if (!user) return;
+    if (code.length < 4 || code.length > 12) { toast.error('Enter the room code (4–12 characters)'); return; }
+    if (!screenshot) { toast.error('Upload a screenshot of your win'); return; }
+    setUploading(true);
+    try {
+      const ext = (screenshot.name.split('.').pop() || 'jpg').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'jpg';
+      const path = `${user.id}/${code}_${Date.now()}.${ext}`;
+      const { error: uploadError } = await supabase.storage.from('match-screenshots').upload(path, screenshot, { contentType: screenshot.type });
+      if (uploadError) throw new Error('Failed to upload screenshot. Please try again.');
+      setResult(await api('/api/match-results', { method: 'POST', body: { roomCode: code, outcome: 'won', screenshotPath: path } }));
+    } catch (err) {
+      toast.error(err.message || 'Failed to submit your result. Please try again.');
+    } finally {
+      setUploading(false);
+    }
+  }
 
-    const handleSubmit = async (e) => {
-        e.preventDefault();
-        if (hasLost) {
-            toast.error('You have declared that you lost this game. You cannot submit a verification for this match.');
-            return;
-        }
-        if (!roomCode || roomCode.trim().length < 4 || roomCode.trim().length > 12 || !screenshot || !user) {
-            toast.error('Room code must be between 4 and 12 characters and all fields must be filled');
-            return;
-        }
+  async function declareLoss() {
+    if (!user || !code) { toast.error('Enter the room code first'); return; }
+    setSavingLoss(true);
+    try {
+      setResult(await api('/api/match-results', { method: 'POST', body: { roomCode: code, outcome: 'lost' } }));
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSavingLoss(false);
+    }
+  }
 
-        setUploading(true);
-        try {
-            // Upload screenshot to storage
-            const fileExt = screenshot.name.split('.').pop();
-            const fileName = `${user.id}/${roomCode}_${Date.now()}.${fileExt}`;
-            const { error: uploadError, data } = await supabase.storage
-                .from('match-screenshots')
-                .upload(fileName, screenshot);
+  if (checking) return <div className="page-loader"><Spinner large /></div>;
 
-            if (uploadError) {
-                console.error('Upload error:', uploadError);
-                throw new Error('Failed to upload screenshot. Please try again.');
-            }
+  if (result) {
+    return <ResultStatus result={result} onPlay={() => navigate('/playgames')} onHistory={() => navigate('/history?tab=matches')} />;
+  }
 
-            // Get public URL
-            const { data: { publicUrl } } = supabase.storage
-                .from('match-screenshots')
-                .getPublicUrl(fileName);
+  return (
+    <>
+      <PageBar title="Report result" onBack={() => navigate('/playgames')} />
+      <Steps />
 
-            // Find existing game record in Supabase (created by the server)
-            const searchRoomCode = (lastGameInfo?.roomCode || roomCode).trim().toUpperCase();
-            const { data: gameData, error: gameError } = await supabase
-                .from('games')
-                .select('id, bet_amount')
-                .eq('room_code', searchRoomCode)
-                .order('created_at', { ascending: false });
-
-            let gameId = null;
-            let betAmount = lastGameInfo?.betAmount || 0;
-
-            if (gameError) {
-                console.error('Error fetching game:', gameError);
-            } else if (gameData && gameData.length > 0) {
-                gameId = gameData[0].id;
-                betAmount = gameData[0].bet_amount || betAmount;
-            } else {
-                console.warn(`Game room not found for code: ${searchRoomCode}. Proceeding with null game_id.`);
-            }
-
-            // Store verification request in database
-            const { error: dbError } = await supabase
-                .from('match_verifications')
-                .insert([{
-                    user_id: user.id,
-                    room_code: searchRoomCode,
-                    screenshot_url: publicUrl,
-                    status: 'pending',
-                    submitted_at: new Date().toISOString(),
-                    bet_amount: betAmount,
-                    game_id: gameId // Link to the existing game, or null if not found
-                }]);
-
-            if (dbError) {
-                console.error('Database error:', dbError);
-                throw new Error('Failed to save verification. Please try again.');
-            }
-
-            toast.success('Match verification submitted successfully!');
-            setRoomCode('');
-            setScreenshot(null);
-            setPreviewUrl(null);
-            const fileInput = document.getElementById('screenshot');
-            if (fileInput) fileInput.value = '';
-        } catch (error) {
-            console.error('Error:', error);
-            toast.error('Failed to submit verification. Please try again.');
-        } finally {
-            setUploading(false);
-        }
-    };
-
-    // Handler for 'I lost the game'
-    const handleILost = async () => {
-        if (user && roomCode) {
-            setLoadingLost(true);
-            // First check if already declared
-            const { data, error: fetchError } = await supabase
-                .from('match_loser_confirmations')
-                .select('id')
-                .eq('user_id', user.id)
-                .eq('room_code', roomCode)
-                .maybeSingle();
-            if (fetchError) {
-                setLoadingLost(false);
-                toast.error('Could not check previous loss declaration. Please try again.');
-                return;
-            }
-            if (data) {
-                setHasLost(true);
-                setLoadingLost(false);
-                toast.info('You have already declared that you lost this game.');
-                return;
-            }
-            // If not declared, insert
-            const { error } = await supabase
-                .from('match_loser_confirmations')
-                .insert([{ user_id: user.id, room_code: roomCode }]);
-            setLoadingLost(false);
-            if (!error) {
-                setHasLost(true);
-                toast.info('You have declared that you lost this game. You cannot submit a verification for this match.');
-            } else {
-                toast.error('Failed to declare loss. Please try again.');
-            }
-        }
-    };
-
-    return (
-        <div className="match-verification-container">
-            <ToastContainer position="top-center" />
-            <div className="verification-card">
-                <h2>Match Verification</h2>
-                {lastGameInfo && (
-                    <div className="game-info">
-                        <p>Opponent: {lastGameInfo.opponent}</p>
-                        <p>Bet Amount: ₹{lastGameInfo.betAmount}</p>
-                        <p>Match Time: {new Date(lastGameInfo.timestamp).toLocaleString()}</p>
-                    </div>
-                )}
-                <p className="verification-info">
-                    Please upload a screenshot of your winning game along with the room code.
-                </p>
-
-                {hasLost && (
-                    <div className="lost-message" style={{ color: 'red', marginBottom: 10 }}>
-                        You have declared that you lost this game. You cannot submit a verification for this match.
-                    </div>
-                )}
-
-                <button
-                    type="button"
-                    className="lost-btn"
-                    onClick={handleILost}
-                    disabled={hasLost || loadingLost}
-                >
-                    {loadingLost ? (
-                        <span><FaSpinner className="spinner-icon" /> Saving...</span>
-                    ) : hasLost ? 'You lost this game' : 'I lost the game'}
-                </button>
-
-                <form onSubmit={handleSubmit} className="verification-form">
-                    <div className="form-group">
-                        <label htmlFor="roomCode">Room Code</label>
-                        <div className="input-with-error">
-                            <input
-                                type="text"
-                                id="roomCode"
-                                value={roomCode}
-                                onChange={(e) => setRoomCode(e.target.value)}
-                                readOnly={!!lastGameInfo}
-                                placeholder="Room code (4-12 characters)"
-                                maxLength={12}
-                            />
-                            {roomCodeError && (
-                                <div className="error-message">{roomCodeError}</div>
-                            )}
-                        </div>
-                    </div>
-
-                    <div className="form-group">
-                        <label htmlFor="screenshot">Game Screenshot</label>
-                        <div className="file-upload-container">
-                            <input
-                                type="file"
-                                id="screenshot"
-                                accept="image/*"
-                                onChange={handleScreenshotChange}
-                                className="file-input"
-                            />
-                            <label htmlFor="screenshot" className="file-upload-label">
-                                <FaUpload className="upload-icon" />
-                                <span>{screenshot ? 'Change Screenshot' : 'Upload Screenshot'}</span>
-                            </label>
-                        </div>
-                        {previewUrl && (
-                            <div className="screenshot-preview">
-                                <img src={previewUrl} alt="Screenshot preview" />
-                            </div>
-                        )}
-                    </div>
-                    <button 
-                        type="submit" 
-                        className="submit-btn" 
-                        disabled={uploading || !roomCode || !screenshot || hasLost}
-                    >
-                        {uploading ? (
-                            <>
-                                <FaSpinner className="spinner-icon" />
-                                Uploading...
-                            </>
-                        ) : (
-                            'Submit Verification'
-                        )}
-                    </button>
-                </form>
+      <div className="card tight mt16">
+        {lastGame ? (
+          <div className="row">
+            <Avatar name={lastGame.opponent || '?'} size="sm" />
+            <div className="grow" style={{ minWidth: 0 }}>
+              <b className="small" style={{ fontSize: 14 }}>vs {lastGame.opponent || 'Opponent'}</b>
+              <div className="xs muted">Room {code} · {rupees(stake)} entry · {formatDateTime(lastGame.timestamp)}</div>
             </div>
+          </div>
+        ) : (
+          <div className="field">
+            <label htmlFor="rc">Ludo King room code</label>
+            <div className="input"><input id="rc" value={roomCode} onChange={(e) => setRoomCode(e.target.value.replace(/\s/g, '').toUpperCase())} placeholder="Room code (4–12 characters)" maxLength={12} /></div>
+          </div>
+        )}
+      </div>
+
+      <p className="overline mt20" style={{ marginBottom: 10 }}>How did it go?</p>
+      <div className="choice">
+        <button className={`win ${outcome === 'won' ? 'on' : ''}`} onClick={() => setOutcome('won')}>
+          <span className="ico ok"><LuTrophy /></span><b>I won</b><small>Upload a screenshot</small>
+        </button>
+        <button className={`lose ${outcome === 'lost' ? 'on' : ''}`} onClick={() => setOutcome('lost')}>
+          <span className="ico danger"><LuX /></span><b>I lost</b><small>Close the match</small>
+        </button>
+      </div>
+
+      {outcome === 'won' && (
+        <>
+          <p className="overline mt20" style={{ marginBottom: 10 }}>Winning screenshot</p>
+          {previewUrl ? (
+            <div className="shot-prev">
+              <img src={previewUrl} alt="Your winning screenshot" />
+              <label className="btn ghost sm chg">Change<input type="file" accept="image/*" onChange={onFile} hidden /></label>
+            </div>
+          ) : (
+            <label className="upload-box">
+              <input type="file" accept="image/*" onChange={onFile} />
+              <div><LuUpload /><b>Upload screenshot</b><small>The Ludo King win screen · under 5 MB</small></div>
+            </label>
+          )}
+          {screenshot && (
+            <div className="row xs muted mt8"><LuImage size={14} className="text-ok" />{screenshot.name} · {(screenshot.size / 1024 / 1024).toFixed(1)} MB</div>
+          )}
+          <button className="btn primary mt16" onClick={submitWin} disabled={uploading || !screenshot || code.length < 4}>
+            {uploading && <Spinner />}{uploading ? 'Uploading…' : 'Submit for verification'}
+          </button>
+          <p className="center xs faint mt12">Fake screenshots lead to a permanent ban</p>
+        </>
+      )}
+
+      {outcome === 'lost' && (
+        <div className="card mt20">
+          <p className="small muted" style={{ lineHeight: 1.5 }}>Confirm you lost room <b style={{ color: 'var(--text)' }}>{code || '—'}</b>. An admin settles the match, and you won't be able to submit it as a win.</p>
+          <button className="btn danger mt12" onClick={declareLoss} disabled={savingLoss || !code}>
+            {savingLoss && <Spinner />}{savingLoss ? 'Saving…' : 'Yes, I lost this game'}
+          </button>
         </div>
-    );
+      )}
+    </>
+  );
 }
 
 export default MatchVerification;

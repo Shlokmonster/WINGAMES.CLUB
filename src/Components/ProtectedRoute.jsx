@@ -1,33 +1,12 @@
-import { Navigate } from 'react-router-dom';
-import { supabase } from '../lib/supabase';
-import { useState, useEffect } from 'react';
+import { Navigate, useLocation } from 'react-router-dom';
+import { useSession } from '../lib/useSession';
+import { PageLoader } from './ui';
 
 export default function ProtectedRoute({ children }) {
-  const [loading, setLoading] = useState(true);
-  const [user, setUser] = useState(null);
+  const { ready, user } = useSession();
+  const location = useLocation();
 
-  useEffect(() => {
-    // Get initial session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setUser(session?.user ?? null);
-      setLoading(false);
-    });
-
-    // Listen for auth changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
-    });
-
-    return () => subscription.unsubscribe();
-  }, []);
-
-  if (loading) {
-    return <div>Loading...</div>;
-  }
-
-  if (!user) {
-    return <Navigate to="/auth" />;
-  }
-
+  if (!ready) return <PageLoader />;
+  if (!user) return <Navigate to="/auth" replace state={{ from: location.pathname }} />;
   return children;
-} 
+}
