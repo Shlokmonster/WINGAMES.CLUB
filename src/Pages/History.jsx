@@ -12,9 +12,9 @@ import { RULES } from '../config/site';
 const TX_FILTERS = [
   { key: 'all', label: 'All', test: () => true },
   { key: 'deposit', label: 'Deposits', test: (t) => t.type === 'deposit' },
-  { key: 'withdrawal', label: 'Withdrawals', test: (t) => t.type === 'withdrawal' || t.type === 'withdrawal_reversal' },
-  { key: 'win', label: 'Winnings', test: (t) => t.type === 'win' },
-  { key: 'bonus', label: 'Bonuses', test: (t) => ['referral', 'referral_bonus', 'signup_bonus'].includes(t.type) },
+  { key: 'withdrawal', label: 'Withdraw', test: (t) => t.type === 'withdrawal' || t.type === 'withdrawal_reversal' },
+  { key: 'win', label: 'Won', test: (t) => t.type === 'win' },
+  { key: 'bonus', label: 'Bonus', test: (t) => ['referral', 'referral_bonus', 'signup_bonus'].includes(t.type) },
 ];
 
 // status -> how the match card shows it
@@ -253,9 +253,9 @@ const History = () => {
 
       {loading ? <PageLoader /> : activeTab === 'transactions' ? (
         <>
-          <div className="chips scroll mt12">
+          <div className="tx-filters" role="tablist" aria-label="Filter transactions">
             {TX_FILTERS.map((f) => (
-              <button key={f.key} className={`chip ${txFilter === f.key ? 'on' : ''}`} onClick={() => setTxFilter(f.key)}>{f.label}</button>
+              <button key={f.key} role="tab" aria-selected={txFilter === f.key} className={`chip ${txFilter === f.key ? 'on' : ''}`} onClick={() => setTxFilter(f.key)}>{f.label}</button>
             ))}
           </div>
           {txGroups.length === 0 ? (
@@ -269,7 +269,7 @@ const History = () => {
         </>
       ) : (
         <>
-          <div className="stat-tiles mt12">
+          <div className="stat-tiles hist-stats">
             <div><b>{stats.played}</b><small>Played</small></div>
             <div><b className="text-ok">{stats.winRate === null ? '—' : `${stats.winRate}%`}</b><small>Win rate</small></div>
             <div><b className={stats.net < 0 ? 'text-danger' : 'accent'}>{stats.net < 0 ? '−' : '+'}{rupeesCompact(Math.abs(stats.net))}</b><small>Net</small></div>

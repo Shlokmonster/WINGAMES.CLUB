@@ -166,12 +166,18 @@
 .tx .amt small { font-size: 10.5px; }
 
 /* ---------------- History ---------------- */
-.day { font-size: 11px; font-weight: 700; color: var(--faint); letter-spacing: 1px; text-transform: uppercase; margin: 18px 2px 8px; }
-.match-card { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 14px; margin-top: 10px; }
+/* History: five filters in one even row that always fits the screen (no sideways scroll, nothing cut off) */
+.tx-filters { display: flex; gap: 6px; margin-top: 16px; }
+.tx-filters .chip { flex: 1 1 auto; justify-content: center; height: 36px; padding: 0 8px; font-size: 12.5px; min-width: 0; }
+.hist-stats { margin-top: 16px; margin-bottom: 6px; }
+.day { font-size: 11px; font-weight: 700; color: var(--faint); letter-spacing: 1px; text-transform: uppercase; margin: 22px 2px 10px; }
+.match-card { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 16px; margin-top: 12px; }
 .match-card .res { font-family: var(--font-display); font-weight: 900; font-size: 15px; }
-.match-card .meta { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.match-card .meta { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.match-card .meta > div { display: grid; gap: 4px; min-width: 0; }
+.match-card .meta > div + div { padding-left: 12px; border-left: 1px solid var(--line); }
 .match-card .meta small { display: block; font-size: 10px; color: var(--faint); font-weight: 700; letter-spacing: .6px; text-transform: uppercase; }
-.match-card .meta b { font-size: 13px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.match-card .meta b { font-size: 14px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 
 /* ---------------- Account ---------------- */
 .profile-head { text-align: center; padding: 10px 0 4px; }
