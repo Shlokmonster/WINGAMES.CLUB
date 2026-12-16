@@ -71,8 +71,16 @@
 .live .names { flex: 1; font-size: 12.5px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .live .names small { display: block; color: var(--muted); font-size: 11px; font-weight: 500; }
 .live .amt { font-family: var(--font-display); font-weight: 800; font-size: 14px; color: var(--accent-fg); }
-.stake-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.stake-grid .chip { justify-content: center; height: 42px; font-size: 14px; }
+.stake-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+/* Create-battle presets: one even row that always fits inside the card */
+.stake-presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.stake-presets .chip { justify-content: center; padding: 0 4px; height: 36px; font-size: 12.5px; }
+.note-link { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; padding: 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.note-link:hover { color: var(--text); }
+.note-input { height: 44px; gap: 8px; }
+.note-input input { flex: 1; min-width: 0; }
+.note-clear { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--muted); }
+.stake-grid .chip { justify-content: center; height: 42px; padding: 0 4px; font-size: 13px; }
 .radar { width: 96px; height: 96px; margin: 8px auto 0; position: relative; display: grid; place-items: center; color: var(--accent-fg); }
 .radar svg { width: 30px; height: 30px; position: relative; }
 .radar span { position: absolute; inset: 0; border-radius: 50%; border: 2px solid var(--accent); opacity: 0; animation: wg-radar 2s infinite; }
@@ -150,7 +158,8 @@
 .qr img { width: 100%; height: 100%; object-fit: cover; }
 .tx { display: flex; gap: 12px; align-items: center; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; }
 .tx .grow b { display: block; font-size: 14px; font-weight: 700; }
-.tx .grow small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Up to two lines, so the balance at the end stays readable on narrow phones; longer text ends with "…". */
+.tx .grow small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; font-size: 12px; line-height: 1.4; color: var(--muted); margin-top: 2px; overflow: hidden; overflow-wrap: anywhere; }
 .tx .amt { text-align: right; flex: none; }
 .tx .amt b { font-family: var(--font-display); font-weight: 800; font-size: 15px; display: block; font-variant-numeric: tabular-nums; }
 .tx .amt b.plus { color: var(--ok); }

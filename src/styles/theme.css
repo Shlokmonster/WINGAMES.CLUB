@@ -144,7 +144,8 @@ input[type=number] { -moz-appearance: textfield; }
 .center { text-align: center; }
 .row { display: flex; align-items: center; gap: 10px; }
 .between { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.stack { display: grid; gap: 10px; }
+/* minmax(0, 1fr): a single column that never grows past its container, so long one-line text in a row shortens with "…" instead of pushing the row out of the frame. */
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .grow { flex: 1; min-width: 0; }
 .mt4 { margin-top: 4px; } .mt8 { margin-top: 8px; } .mt12 { margin-top: 12px; }
 .mt16 { margin-top: 16px; } .mt20 { margin-top: 20px; } .mt24 { margin-top: 24px; }

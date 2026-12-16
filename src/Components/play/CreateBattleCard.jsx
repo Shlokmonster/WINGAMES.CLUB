@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { LuMessageCircle } from 'react-icons/lu';
+import { LuMessageCircle, LuX } from 'react-icons/lu';
 import { Spinner } from '../ui';
 import { rupees } from '../../lib/format';
 import { RULES, STAKES } from '../../config/site';
@@ -47,22 +47,13 @@ export default function CreateBattleCard({
         </button>
       </form>
 
-      <div className="chips scroll mt12">
+      <div className="stake-presets mt12">
         {STAKES.map((s) => (
           <button key={s} type="button" className={`chip ${value === s ? 'on' : ''}`} onClick={() => onAmount(String(s))} disabled={creating}>
             {rupees(s)}
           </button>
         ))}
-        <button type="button" className={`chip ${showComment ? 'on' : ''}`} onClick={() => setShowComment((v) => !v)}>
-          <LuMessageCircle size={13} />Note
-        </button>
       </div>
-
-      {showComment && (
-        <div className="input mt12" style={{ height: 44 }}>
-          <input value={comment} onChange={(e) => onComment(e.target.value)} placeholder='Add a note, e.g. "Quick game, no timepass"' maxLength={60} disabled={creating} />
-        </div>
-      )}
 
       <div className="prize-line">
         <span className={tooLow || tooHigh ? 'text-danger' : ''}>
@@ -70,6 +61,17 @@ export default function CreateBattleCard({
         </span>
         {value >= RULES.minBattle && <span>Winner gets <b>{rupees(value * RULES.prizeMultiplier)}</b></span>}
       </div>
+      {showComment ? (
+        <div className="input note-input mt12">
+          <LuMessageCircle size={15} className="muted" />
+          <input value={comment} onChange={(e) => onComment(e.target.value)} placeholder='e.g. "Quick game, no timepass"' maxLength={60} disabled={creating} aria-label="Note for your battle" />
+          <button type="button" className="note-clear" onClick={() => { onComment(''); setShowComment(false); }} aria-label="Remove note"><LuX size={15} /></button>
+        </div>
+      ) : (
+        <button type="button" className="note-link" onClick={() => setShowComment(true)} disabled={creating}>
+          <LuMessageCircle size={13} />Add a note (optional)
+        </button>
+      )}
       {hasOpenBattle && <p className="xs muted mt8">You already have an open battle. It's pinned below.</p>}
     </section>
   );

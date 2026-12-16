@@ -11,6 +11,7 @@ const TX_TYPES = {
   referral_bonus: { label: 'Referral bonus', icon: LuGift, tone: 'accent', sign: '+' },
   signup_bonus: { label: 'Welcome bonus', icon: LuSparkles, tone: 'accent', sign: '+' },
   withdrawal_reversal: { label: 'Withdrawal reversed', icon: LuRefreshCw, tone: 'info', sign: '+' },
+  refund: { label: 'Entry refunded', icon: LuRefreshCw, tone: 'info', sign: '+' },
   admin_adjust: { label: 'Adjustment by support', icon: LuSettings2, tone: 'mute', sign: '' },
 };
 

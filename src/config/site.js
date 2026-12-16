@@ -31,6 +31,6 @@ export const RULES = {
   restrictedStates: ['Assam', 'Odisha', 'Sikkim', 'Nagaland', 'Telangana', 'Andhra Pradesh', 'Tamil Nadu', 'Karnataka'],
 };
 
-export const STAKES = [50, 100, 250, 500, 1000, 2000];
+export const STAKES = [50, 100, 250, 500, 1000]; // preset buttons; any amount can still be typed
 export const DEPOSIT_CHIPS = [100, 500, 1000, 2000, 5000];
 export const WITHDRAW_CHIPS = [150, 500, 1000, 2000, 5000];
