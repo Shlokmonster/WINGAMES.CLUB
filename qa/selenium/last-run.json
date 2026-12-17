@@ -1,0 +1,19 @@
+[
+  {
+    "browser": "chrome",
+    "status": "PASSED",
+    "pass": 8,
+    "total": 8,
+    "fails": []
+  },
+  {
+    "browser": "firefox",
+    "status": "SKIPPED",
+    "note": "Process (pid=92523) unexpectedly closed with status 1"
+  },
+  {
+    "browser": "safari",
+    "status": "SKIPPED",
+    "note": "Could not create a session: You must enable 'Allow remote automation' in the Developer section of Safari Settings to control Safari via WebDriver."
+  }
+]

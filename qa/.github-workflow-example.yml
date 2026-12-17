@@ -1,0 +1,25 @@
+# Example only — copy to .github/workflows/qa.yml to use. Not active.
+name: QA
+on: [push, pull_request]
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+    env:
+      REDIS_URL: redis://localhost:6379
+      VITE_SUPABASE_URL: http://127.0.0.1:54321   # fake: never use real secrets in CI tests
+      VITE_SUPABASE_ANON_KEY: qa-fake
+      SUPABASE_SERVICE_ROLE_KEY: qa-fake
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npm test                      # integration suite
+      - run: npm ci --prefix qa
+      - run: npm run test:unit --prefix qa
+      - run: npm run test:e2e --prefix qa
+      - run: QA_BROWSERS=chrome npm run test:selenium --prefix qa
