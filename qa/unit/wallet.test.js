@@ -1,7 +1,7 @@
 import { createRequire } from 'module';
 import { createFakeSupabase } from '../../tests/helpers/fakeSupabase.mjs';
 const require = createRequire(import.meta.url);
-const { toMoney, debitWallet, creditWallet, getBalance, changeBalance } = require('../../lib/wallet.cjs');
+const { toMoney, debitWallet, creditWallet, getBalance, changeBalance } = require('../../server/lib/wallet.cjs');
 
 const db = (balance = 100) => createFakeSupabase({ tables: { wallets: [{ user_id: 'u1', balance, total_bet_amount: 0, total_deposited: 0 }] } });
 

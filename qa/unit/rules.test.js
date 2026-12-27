@@ -1,11 +1,11 @@
 import { createRequire } from 'module';
 import { RULES as UI_RULES } from '../../src/config/site.js';
 const require = createRequire(import.meta.url);
-const { resultState, PRIZE_MULTIPLIER, UNDECIDED, NEEDS_DECISION, STATES } = require('../../lib/results.cjs');
-const { REFERRAL_RATE } = require('../../lib/referrals.cjs');
-const { storagePath, isOwnPath, BUCKETS } = require('../../lib/storage.cjs');
-const { normalizeRoomCode } = require('../../lib/redisRooms.cjs');
-const { queueKey, userKey, QUEUE_TTL_SECONDS } = require('../../lib/matchmakingQueue.cjs');
+const { resultState, PRIZE_MULTIPLIER, UNDECIDED, NEEDS_DECISION, STATES } = require('../../server/lib/results.cjs');
+const { REFERRAL_RATE } = require('../../server/lib/referrals.cjs');
+const { storagePath, isOwnPath, BUCKETS } = require('../../server/lib/storage.cjs');
+const { normalizeRoomCode } = require('../../server/lib/redisRooms.cjs');
+const { queueKey, userKey, QUEUE_TTL_SECONDS } = require('../../server/lib/matchmakingQueue.cjs');
 
 const players = (...reports) => reports.map((report, i) => ({ userId: `u${i}`, report }));
 
