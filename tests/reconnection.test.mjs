@@ -11,8 +11,8 @@ const {
   redisClient,
   handleGracePeriodExpiry,
   processDueDisconnectExpiries
-} = require('../server.cjs');
-const rooms = require('../lib/redisRooms.cjs');
+} = require('../server/index.cjs');
+const rooms = require('../server/lib/redisRooms.cjs');
 import { createFakeSupabase, installFake } from './helpers/fakeSupabase.mjs';
 import { seedAndShare, cleanupBattles, walletsFor } from './helpers/match.mjs';
 

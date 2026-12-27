@@ -5,8 +5,8 @@ import { io as ioClient } from 'socket.io-client';
 import { createFakeSupabase, installFake } from './helpers/fakeSupabase.mjs';
 
 const require = createRequire(import.meta.url);
-const { supabase, startServer, stopServer, redisClient } = require('../server.cjs');
-const queue = require('../lib/matchmakingQueue.cjs');
+const { supabase, startServer, stopServer, redisClient } = require('../server/index.cjs');
+const queue = require('../server/lib/matchmakingQueue.cjs');
 
 const USERS = {
   'tok-ana': { id: 'mm-ana', email: 'ana@example.com' },

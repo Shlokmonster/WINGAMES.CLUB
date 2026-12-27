@@ -41,7 +41,7 @@ export default [
 
   // Node server and its modules
   {
-    files: ['server.cjs', 'lib/**/*.cjs'],
+    files: ['server.cjs', 'server/**/*.cjs'],
     languageOptions: { ecmaVersion: 'latest', sourceType: 'commonjs', globals: globals.node },
     rules: {
       ...js.configs.recommended.rules,
