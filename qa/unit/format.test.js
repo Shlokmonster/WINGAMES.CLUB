@@ -48,5 +48,5 @@ describe('format.timeAgo / dayLabel', () => {
     expect(timeAgo(new Date(Date.now() + 99999).toISOString())).toBe('just now');
     expect(timeAgo(null)).toBe('');
   });
-  test('dayLabel returns Today for current time', () => expect(dayLabel(new Date(Date.now()))).toBe('Today'));
+  test('dayLabel returns Today for current time', () => expect(dayLabel(new Date())).toBe('Today'));
 });
