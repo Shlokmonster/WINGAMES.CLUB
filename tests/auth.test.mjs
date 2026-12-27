@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { io as ioClient } from 'socket.io-client';
 
 const require = createRequire(import.meta.url);
-const { io, supabase, startServer, stopServer, redisClient } = require('../server.cjs');
+const { io, supabase, startServer, stopServer, redisClient } = require('../server/index.cjs');
 
 let baseUrl;
 let activeVerifier;

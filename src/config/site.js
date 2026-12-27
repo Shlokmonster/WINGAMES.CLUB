@@ -22,7 +22,7 @@ export const RULES = {
   minBattle: 50,
   minDeposit: 100,
   minWithdrawal: 150,
-  prizeMultiplier: 2,       // prize = entry × 2 (server.cjs createBattle)
+  prizeMultiplier: 2,       // prize = entry × 2 (server/index.cjs createBattle)
   referralPercent: 2,       // referrer earns 2% of a referred friend's winnings
   signupBonus: 50,          // every new account gets ₹50
   kycRequiredAbove: 500,    // a single withdrawal above this needs approved KYC (lib/httpApi.cjs)

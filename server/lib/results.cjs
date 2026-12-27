@@ -35,7 +35,7 @@ const STATES = {
 const NEEDS_DECISION = ['disputed', 'agreed', 'one_report', 'one_lost', 'both_lost'];
 
 // Called with a gameId once a game is over for the lobby's "Live battles" list:
-// both players have reported, or an admin settled it. The server sets this (see server.cjs).
+// both players have reported, or an admin settled it. The server sets this (see server/index.cjs).
 let onGameFinished = () => {};
 function setGameFinishedHook(fn) { onGameFinished = typeof fn === 'function' ? fn : () => {}; }
 const notifyFinished = (gameId) => { Promise.resolve().then(() => onGameFinished(gameId)).catch((e) => console.error('game-finished hook failed:', e)); };

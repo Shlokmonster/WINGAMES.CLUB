@@ -37,12 +37,12 @@ The deadline lives in Redis instead of the server's memory, so a restart can't l
 
 | Problem | Answer | Code |
 |---|---|---|
-| Two players join the same battle at once | Redis lets only one request remove it from the open list | [`server.cjs`](server.cjs) |
-| Two players enter the quick-match queue together | One Lua script finds an opponent or joins the queue, with no gap between | [`matchmakingQueue.cjs`](lib/matchmakingQueue.cjs) |
-| Someone double-taps "I'm ready" | The room records the entry once, however many times it arrives | [`redisRooms.cjs`](lib/redisRooms.cjs) |
-| A fake user ID is sent from the browser | The server ignores it and uses the ID from the verified login token | [`server.cjs`](server.cjs) |
-| Two wallet changes land together | The update only goes through if the balance hasn't changed since it was read | [`wallet.cjs`](lib/wallet.cjs) |
-| Both players say they won | Nobody is paid until an admin compares the screenshots | [`results.cjs`](lib/results.cjs) |
+| Two players join the same battle at once | Redis lets only one request remove it from the open list | [`server/index.cjs`](server/index.cjs) |
+| Two players enter the quick-match queue together | One Lua script finds an opponent or joins the queue, with no gap between | [`matchmakingQueue.cjs`](server/lib/matchmakingQueue.cjs) |
+| Someone double-taps "I'm ready" | The room records the entry once, however many times it arrives | [`redisRooms.cjs`](server/lib/redisRooms.cjs) |
+| A fake user ID is sent from the browser | The server ignores it and uses the ID from the verified login token | [`server/index.cjs`](server/index.cjs) |
+| Two wallet changes land together | The update only goes through if the balance hasn't changed since it was read | [`wallet.cjs`](server/lib/wallet.cjs) |
+| Both players say they won | Nobody is paid until an admin compares the screenshots | [`results.cjs`](server/lib/results.cjs) |
 
 ## Tests
 
@@ -63,6 +63,19 @@ They run against a real Redis, and most of them start the real server.
 npm test     # needs Redis running locally
 ```
 
+## Folder structure
+
+```
+├── src/          React app
+├── public/       Icons and PWA files
+├── server/       Node.js server
+│   ├── index.cjs   Socket.IO events, matches, restarts
+│   └── lib/        Rooms, queue, wallet, results, REST routes
+├── supabase/     Database schema and migrations (archive/ holds old scripts)
+├── tests/        67 tests
+└── docs/         README images
+```
+
 ## Run it on your machine
 
 You need Node.js, Redis and a [Supabase](https://supabase.com) project.
@@ -73,7 +86,7 @@ cd WINGAMES.CLUB
 npm install
 ```
 
-1. In the Supabase SQL editor, run [`complete_schema.sql`](complete_schema.sql), then the two files in [`supabase/migrations`](supabase/migrations) in date order.
+1. In the Supabase SQL editor, run [`supabase/schema.sql`](supabase/schema.sql), then the two files in [`supabase/migrations`](supabase/migrations) in date order.
 2. Create a `.env` file:
 
 ```ini

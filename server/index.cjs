@@ -116,7 +116,7 @@ const PRIZE_MULTIPLIER = 2;          // winner takes 2× the entry fee
 const ROOM_CODE_TIMEOUT_MS = 180 * 1000;   // creator must share the Ludo King code within 3 minutes
 const READY_TIMEOUT_MS = 15 * 60 * 1000;   // a matched battle that never starts is cleared after 15 minutes
 // A game leaves "Live battles" when both players report the result or an admin settles it
-// (lib/results.cjs → removeRunningBattleForGame). If nobody reports, it drops off after an hour.
+// (server/lib/results.cjs → removeRunningBattleForGame). If nobody reports, it drops off after an hour.
 const RUNNING_BATTLE_TTL_MS = 60 * 60 * 1000;
 const OPEN_BATTLE_OFFLINE_GRACE_MS = 30 * 1000; // open battle is removed once its creator is offline this long
 const ROOM_CODE_RE = /^[A-Z0-9]{4,12}$/;
@@ -959,7 +959,7 @@ registerHttpApi(app, {
   getAllRunningBattles,
 });
 
-// Start / stop helpers so tests can import server.cjs without auto-binding port 3001
+// Start / stop helpers so tests can import this file without auto-binding port 3001
 const PORT = process.env.PORT || 3001;
 
 async function startServer(portOrOptions = PORT) {

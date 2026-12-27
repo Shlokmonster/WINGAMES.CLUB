@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { createFakeSupabase, installFake } from './helpers/fakeSupabase.mjs';
 
 const require = createRequire(import.meta.url);
-const { supabase, startServer, stopServer } = require('../server.cjs');
+const { supabase, startServer, stopServer } = require('../server/index.cjs');
 
 const USERS = {
   'tok-asha': { id: 'u-asha', email: '9100000001@wingames.club' },

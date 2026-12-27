@@ -6,8 +6,8 @@ import { createFakeSupabase, installFake } from './helpers/fakeSupabase.mjs';
 import { seedMatchedBattle, cleanupBattles, walletsFor, waitFor, expectNone } from './helpers/match.mjs';
 
 const require = createRequire(import.meta.url);
-const { supabase, startServer, stopServer, redisClient, sweepStaleMatchedBattles } = require('../server.cjs');
-const rooms = require('../lib/redisRooms.cjs');
+const { supabase, startServer, stopServer, redisClient, sweepStaleMatchedBattles } = require('../server/index.cjs');
+const rooms = require('../server/lib/redisRooms.cjs');
 
 const TOKENS = {
   'tok-asha': { id: 'mf-asha', email: 'asha@example.com' },
